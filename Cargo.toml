@@ -7,6 +7,10 @@ members = [
     "crates/connect-storage",
     "crates/connect-transfer",
     "crates/connect-transport",
+    "crates/connect-theme",
+    "crates/connect-ipc",
+    "crates/connect-agent",
+    "crates/connect-testkit",
 ]
 
 [workspace.package]
@@ -43,13 +47,13 @@ blake3 = "1"
 unicode-normalization = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
-proptest = { version = "1", default-features = false, features = ["std"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
