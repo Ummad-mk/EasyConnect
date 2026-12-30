@@ -5,6 +5,8 @@ members = [
     "crates/connect-protocol",
     "crates/connect-identity",
     "crates/connect-storage",
+    "crates/connect-transfer",
+    "crates/connect-transport",
 ]
 
 [workspace.package]
