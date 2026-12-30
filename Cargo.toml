@@ -1,0 +1,53 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/connect-core",
+    "crates/connect-protocol",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/Ummad-mk/EasyConnect"
+publish = false
+
+[workspace.dependencies]
+connect-core = { path = "crates/connect-core" }
+connect-protocol = { path = "crates/connect-protocol" }
+connect-identity = { path = "crates/connect-identity" }
+connect-storage = { path = "crates/connect-storage" }
+connect-transport = { path = "crates/connect-transport" }
+connect-transfer = { path = "crates/connect-transfer" }
+connect-theme = { path = "crates/connect-theme" }
+connect-ipc = { path = "crates/connect-ipc" }
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "io-util", "macros", "signal"] }
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+mdns-sd = "0.13"
+ring = "0.17"
+blake3 = "1"
+unicode-normalization = "0.1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+tempfile = "3"
+proptest = { version = "1", default-features = false, features = ["std"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+] }

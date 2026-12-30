@@ -1,0 +1,13 @@
+[package]
+name = "connect-core"
+description = "Core domain types, permission policies, connection state machine, and typed errors for EasyConnect."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
