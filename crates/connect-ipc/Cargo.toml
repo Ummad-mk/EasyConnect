@@ -1,0 +1,17 @@
+[package]
+name = "connect-ipc"
+description = "Per-user, per-session local IPC (Windows named pipe with SDDL ACLs) and single-instance lock for EasyConnect."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+connect-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

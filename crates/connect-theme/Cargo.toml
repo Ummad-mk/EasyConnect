@@ -1,0 +1,12 @@
+[package]
+name = "connect-theme"
+description = "Standalone EasySystem theme tokens and backdrop specs ported from EasyShell (MIT-compatible, zero runtime dependency)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
