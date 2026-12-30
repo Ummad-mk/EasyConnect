@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime / test state (never commit identities, keys, or journals)
+*.der
+*.key
+*.pem
+*.db
+*.db-wal
+*.db-shm
+*.ecpart
+.easyconnect-state/
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/local.properties
+
+# Logs & fuzz artifacts
+*.log
+fuzz/artifacts/
+fuzz/corpus/
