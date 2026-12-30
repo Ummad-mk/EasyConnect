@@ -1,12 +1,17 @@
 //! End-to-end loopback security & EasyDrop transfer tests over real QUIC / mTLS 1.3.
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use connect_core::{ConnectError, DeviceOs};
 use connect_identity::{Identity, InviteRegistry, PairingInvite};
+use connect_protocol::{
+    FileHeader, MAX_CONTROL_FRAME, MAX_FRAME, Message, TransferDone, TransferItem, TransferOffer,
+    read_frame, write_frame,
+};
 use connect_storage::Store;
 use connect_transfer::{blake3_file, collect_sources, staging_path_for};
-use connect_transport::{TransportEndpoint, pairing, transfer_wire};
+use connect_transport::{SessionCoordinator, TransportEndpoint, pairing, transfer_wire};
 
 #[tokio::test]
 async fn valid_pairing_produces_matching_code_and_rejects_replay() {
@@ -38,10 +43,8 @@ async fn valid_pairing_produces_matching_code_and_rejects_replay() {
         .await
         .unwrap();
 
-        // Attempting a replay of the same invite must fail.
         let replay = reg.verify_and_consume(&invite.invite_id, &invite.nonce);
         assert!(matches!(replay, Err(ConnectError::InviteReplayed)));
-        // Wait for the client to receive PairConfirm and close gracefully.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
         ep_a.close();
         paired
@@ -104,7 +107,6 @@ async fn easydrop_transfer_verifies_integrity_and_handles_zero_byte_and_resume()
 
     let expected_hash = blake3_file(&big_file).unwrap();
 
-    // Pre-populate a partial `.ecpart` staging file to verify offset resume works.
     let tx_id = "tx-resume-01";
     let partial = staging_path_for(dst_dir.path(), tx_id, "payload.bin");
     std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
@@ -141,7 +143,6 @@ async fn easydrop_transfer_verifies_integrity_and_handles_zero_byte_and_resume()
         let res = transfer_wire::receive_transfer(&conn, &sender_fp, &dst_path, |_| true)
             .await
             .unwrap();
-        // Wait for the sender to receive TransferOutcome and close gracefully.
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
         ep_recv.close();
         res
@@ -165,4 +166,179 @@ async fn easydrop_transfer_verifies_integrity_and_handles_zero_byte_and_resume()
     let received_zero = dst_dir.path().join("empty.txt");
     assert_eq!(blake3_file(&received_big).unwrap(), expected_hash);
     assert_eq!(std::fs::metadata(&received_zero).unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn corrupt_blake3_hash_fails_and_cleans_staging() {
+    let dst_dir = tempfile::tempdir().unwrap();
+    let id_sender = Arc::new(Identity::generate().unwrap());
+    let id_recv = Arc::new(Identity::generate().unwrap());
+
+    let ep_recv = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_recv.clone()).unwrap();
+    let ep_send =
+        TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_sender.clone()).unwrap();
+    let recv_addr = ep_recv.local_addr().unwrap();
+    let dst_path = dst_dir.path().to_path_buf();
+
+    let recv_task = tokio::spawn(async move {
+        let (conn, sender_fp) = ep_recv.accept().await.unwrap().unwrap();
+        let err = transfer_wire::receive_transfer(&conn, &sender_fp, &dst_path, |_| true)
+            .await
+            .unwrap_err();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        ep_recv.close();
+        err
+    });
+
+    let (conn, _) = ep_send
+        .connect(recv_addr, Some(&id_recv.fingerprint))
+        .await
+        .unwrap();
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap();
+    let tx_id = "tx-corrupt-01";
+    let offer = Message::TransferOffer(TransferOffer {
+        transfer_id: tx_id.into(),
+        items: vec![TransferItem {
+            path: "secret.txt".into(),
+            size: 11,
+            dir: false,
+            mtime_ms: None,
+        }],
+        total_bytes: 11,
+        expires_at_unix: now_unix() + 60,
+    });
+    write_frame(&mut ctrl_send, &offer, MAX_FRAME)
+        .await
+        .unwrap();
+    let _accept: Message = read_frame(&mut ctrl_recv, MAX_CONTROL_FRAME).await.unwrap();
+
+    let mut uni = conn.open_uni().await.unwrap();
+    write_frame(
+        &mut uni,
+        &FileHeader {
+            transfer_id: tx_id.into(),
+            item_index: 0,
+            offset: 0,
+        },
+        MAX_CONTROL_FRAME,
+    )
+    .await
+    .unwrap();
+    uni.write_all(b"hello world").await.unwrap();
+    uni.finish().unwrap();
+
+    // Send a deliberately wrong BLAKE3 digest.
+    write_frame(
+        &mut ctrl_send,
+        &Message::TransferDone(TransferDone {
+            transfer_id: tx_id.into(),
+            blake3_hashes: vec!["0".repeat(64)],
+        }),
+        MAX_FRAME,
+    )
+    .await
+    .unwrap();
+    let _ = ctrl_send.finish();
+    let outcome: Message = read_frame(&mut ctrl_recv, MAX_CONTROL_FRAME).await.unwrap();
+    assert!(matches!(outcome, Message::TransferOutcome(o) if !o.ok));
+    conn.close(0u32.into(), b"done");
+    ep_send.wait_idle().await;
+
+    let err = recv_task.await.unwrap();
+    assert!(matches!(err, ConnectError::IntegrityMismatch { .. }));
+    assert!(!dst_dir.path().join("secret.txt").exists());
+    assert!(!staging_path_for(dst_dir.path(), tx_id, "secret.txt").exists());
+}
+
+#[tokio::test]
+async fn path_traversal_offer_is_rejected_over_quic() {
+    let dst_dir = tempfile::tempdir().unwrap();
+    let id_sender = Arc::new(Identity::generate().unwrap());
+    let id_recv = Arc::new(Identity::generate().unwrap());
+
+    let ep_recv = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_recv.clone()).unwrap();
+    let ep_send =
+        TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_sender.clone()).unwrap();
+    let recv_addr = ep_recv.local_addr().unwrap();
+    let dst_path = dst_dir.path().to_path_buf();
+
+    let recv_task = tokio::spawn(async move {
+        let (conn, sender_fp) = ep_recv.accept().await.unwrap().unwrap();
+        let err = transfer_wire::receive_transfer(&conn, &sender_fp, &dst_path, |_| true)
+            .await
+            .unwrap_err();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        ep_recv.close();
+        err
+    });
+
+    let (conn, _) = ep_send
+        .connect(recv_addr, Some(&id_recv.fingerprint))
+        .await
+        .unwrap();
+    let (mut ctrl_send, mut ctrl_recv) = conn.open_bi().await.unwrap();
+    let offer = Message::TransferOffer(TransferOffer {
+        transfer_id: "tx-evil-01".into(),
+        items: vec![TransferItem {
+            path: "../escape.txt".into(),
+            size: 5,
+            dir: false,
+            mtime_ms: None,
+        }],
+        total_bytes: 5,
+        expires_at_unix: now_unix() + 60,
+    });
+    write_frame(&mut ctrl_send, &offer, MAX_FRAME)
+        .await
+        .unwrap();
+    let reply: Message = read_frame(&mut ctrl_recv, MAX_CONTROL_FRAME).await.unwrap();
+    assert!(matches!(reply, Message::TransferReject(_)));
+    conn.close(0u32.into(), b"done");
+    ep_send.wait_idle().await;
+
+    let err = recv_task.await.unwrap();
+    assert!(matches!(err, ConnectError::UnsafePath(_)));
+}
+
+#[tokio::test]
+async fn mid_session_revocation_closes_active_connection() {
+    let id_a = Arc::new(Identity::generate().unwrap());
+    let id_b = Arc::new(Identity::generate().unwrap());
+
+    let ep_a = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_a.clone()).unwrap();
+    let ep_b = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_b.clone()).unwrap();
+    let addr_a = ep_a.local_addr().unwrap();
+
+    let coordinator = Arc::new(SessionCoordinator::new());
+    let coord_srv = coordinator.clone();
+    let server = tokio::spawn(async move {
+        let (conn, peer_fp) = ep_a.accept().await.unwrap().unwrap();
+        let peer_id = peer_fp.device_id();
+        coord_srv.register(peer_id.clone(), conn.clone());
+        assert!(coord_srv.is_online(&peer_id));
+        assert_eq!(coord_srv.active_peer_count(), 1);
+
+        // Wait briefly, then revoke mid-session.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let killed = coord_srv.revoke_and_close(&peer_id);
+        assert_eq!(killed, 1);
+        assert!(!coord_srv.is_online(&peer_id));
+        assert_eq!(coord_srv.active_peer_count(), 0);
+        ep_a.close();
+    });
+
+    let (conn_b, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    let close_reason = tokio::time::timeout(std::time::Duration::from_secs(2), conn_b.closed())
+        .await
+        .expect("client connection must close promptly on revocation");
+    assert!(close_reason.to_string().contains("revoked"));
+    ep_b.close();
+    server.await.unwrap();
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
