@@ -2,17 +2,21 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
-use connect_core::{DeviceId, DeviceOs, Visibility, normalize_device_name};
+use anyhow::{Context, Result, bail};
+use connect_core::{
+    Capability, DeviceId, DeviceOs, PeerSummary, PermissionDecision, Visibility,
+    normalize_device_name,
+};
 use connect_identity::{Identity, InviteRegistry, PairingInvite, default_keystore};
-use connect_ipc::{IPC_VERSION, IpcRequest, IpcResponse};
-use connect_storage::Store;
+use connect_ipc::{IPC_VERSION, IpcRequest, IpcResponse, PermissionEntry, TransferHistoryItem};
+use connect_storage::{Store, TransferHistoryRecord};
 use connect_theme::{Palette, ThemePref};
 use connect_transfer::collect_sources;
-use connect_transport::{TransportEndpoint, pairing, transfer_wire};
+use connect_transport::discovery::DiscoveryService;
+use connect_transport::{SessionCoordinator, TransportEndpoint, pairing, transfer_wire};
 
 fn default_state_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -38,7 +42,33 @@ fn load_state(state_dir: &PathBuf) -> Result<(Identity, Store, String)> {
     Ok((identity, store, name))
 }
 
-#[tokio::main]
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn parse_visibility(raw: &str) -> Result<Visibility> {
+    match raw.to_ascii_lowercase().as_str() {
+        "off" => Ok(Visibility::Off),
+        "trusted" => Ok(Visibility::Trusted),
+        "pairing" => Ok(Visibility::Pairing),
+        other => bail!("invalid visibility '{other}' (expected: off, trusted, pairing)"),
+    }
+}
+
+fn parse_capability(raw: &str) -> Result<Capability> {
+    serde_json::from_str::<Capability>(&format!("\"{}\"", raw.to_ascii_lowercase()))
+        .with_context(|| format!("unknown capability '{raw}'"))
+}
+
+fn parse_decision(raw: &str) -> Result<PermissionDecision> {
+    serde_json::from_str::<PermissionDecision>(&format!("\"{}\"", raw.to_ascii_lowercase()))
+        .with_context(|| format!("invalid decision '{raw}' (expected: deny, prompt, allow)"))
+}
+
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -88,6 +118,59 @@ async fn main() -> Result<()> {
                     println!("{}  {}  ({:?})  [{}]", p.device_id, p.name, p.os, state);
                 }
             }
+        }
+        "history" => {
+            let limit: usize = arg_value(&args, "--limit")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20);
+            let (_id, store, _name) = load_state(&state_dir)?;
+            let rows = store.list_history(limit)?;
+            if rows.is_empty() {
+                println!("No transfer history.");
+            } else {
+                for r in rows {
+                    let err_note = r
+                        .error
+                        .as_deref()
+                        .map(|e| format!(" ({e})"))
+                        .unwrap_or_default();
+                    println!(
+                        "{}  {}  {}  {} bytes  {} item(s)  [{}]{}",
+                        r.transfer_id,
+                        r.direction,
+                        r.peer_id,
+                        r.total_bytes,
+                        r.item_count,
+                        r.status,
+                        err_note
+                    );
+                }
+            }
+        }
+        "permissions" => {
+            let target = args
+                .get(1)
+                .context("usage: easyconnect-agent permissions <device-id>")?;
+            let dev_id = DeviceId::parse(target)?;
+            let (_id, store, _name) = load_state(&state_dir)?;
+            let policy = store.get_policy(&dev_id)?;
+            println!("Permissions for {dev_id}:");
+            for (cap, dec) in policy.iter() {
+                println!("  {:<20} {:?}", cap.as_str(), dec);
+            }
+        }
+        "set-permission" => {
+            let target = args
+                .get(1)
+                .context("usage: easyconnect-agent set-permission <device-id> <capability> <deny|prompt|allow>")?;
+            let cap_raw = args.get(2).context("missing capability")?;
+            let dec_raw = args.get(3).context("missing decision")?;
+            let dev_id = DeviceId::parse(target)?;
+            let cap = parse_capability(cap_raw)?;
+            let dec = parse_decision(dec_raw)?;
+            let (_id, store, _name) = load_state(&state_dir)?;
+            store.set_permission(&dev_id, cap, dec)?;
+            println!("Updated {} for {} -> {:?}", cap.as_str(), dev_id, dec);
         }
         "revoke" => {
             let target = args
@@ -219,13 +302,30 @@ async fn main() -> Result<()> {
                 .filter(|p| !p.revoked)
                 .context("peer not trusted or revoked")?;
             let (items, sources) = collect_sources(&[PathBuf::from(&file_arg)])?;
+            let total_bytes: u64 = items.iter().filter(|i| !i.dir).map(|i| i.size).sum();
+            let item_count = items.len() as u32;
             let ep = TransportEndpoint::bind("0.0.0.0:0".parse()?, Arc::new(identity))?;
             let (conn, _) = ep.connect(target_addr, Some(&peer.fingerprint)).await?;
-            let tx_id = format!("tx-{}", std::process::id());
-            transfer_wire::send_transfer(&conn, &tx_id, &items, &sources).await?;
-            println!("Transfer {tx_id} completed and verified.");
+            let tx_id = format!("tx-{}-{}", std::process::id(), now_unix());
+            let result = transfer_wire::send_transfer(&conn, &tx_id, &items, &sources).await;
             conn.close(0u32.into(), b"done");
             ep.wait_idle().await;
+            let (status, error) = match &result {
+                Ok(()) => ("ok", None),
+                Err(e) => ("failed", Some(e.to_string())),
+            };
+            let _ = store.record_transfer(&TransferHistoryRecord {
+                transfer_id: tx_id.clone(),
+                peer_id: dev_id.to_string(),
+                direction: "send".into(),
+                total_bytes,
+                item_count,
+                status: status.into(),
+                error,
+                completed_at_unix: now_unix(),
+            });
+            result?;
+            println!("Transfer {tx_id} completed and verified.");
         }
         "listen" => {
             let bind_addr: SocketAddr = arg_value(&args, "--bind")
@@ -235,18 +335,46 @@ async fn main() -> Result<()> {
                 arg_value(&args, "--inbox")
                     .unwrap_or_else(|| state_dir.join("Received").to_string_lossy().to_string()),
             );
+            let initial_vis = match arg_value(&args, "--visibility") {
+                Some(v) => parse_visibility(&v)?,
+                None => Visibility::Trusted,
+            };
+            let no_mdns = args.iter().any(|a| a == "--no-mdns");
+
             let (identity, store, name) = load_state(&state_dir)?;
             let dev_id = identity.device_id.to_string();
-            let trusted_count = store
-                .list_trusted_peers()?
-                .into_iter()
-                .filter(|p| !p.revoked)
-                .count();
+            let store = Arc::new(Mutex::new(store));
+            let sessions = Arc::new(SessionCoordinator::new());
+            let visibility = Arc::new(Mutex::new(initial_vis));
+            let shutdown = Arc::new(tokio::sync::Notify::new());
+
             let ep = TransportEndpoint::bind(bind_addr, Arc::new(identity))?;
             let local_addr = ep.local_addr()?;
+            let port = local_addr.port();
+
+            let discovery = if no_mdns {
+                None
+            } else {
+                match DiscoveryService::start() {
+                    Ok((mut svc, _rx)) => {
+                        let hint = &dev_id[..dev_id.len().min(12)];
+                        if let Err(e) = svc.advertise(hint, port, initial_vis) {
+                            tracing::warn!("mDNS advertise skipped: {e}");
+                        }
+                        Some(Arc::new(Mutex::new(svc)))
+                    }
+                    Err(e) => {
+                        tracing::warn!("mDNS unavailable: {e}");
+                        None
+                    }
+                }
+            };
+
             println!(
-                "EasyConnect agent listening on {local_addr} (inbox: {})",
-                inbox.display()
+                "EasyConnect agent listening on {local_addr} (inbox: {}, visibility: {:?}, mDNS: {})",
+                inbox.display(),
+                initial_vis,
+                discovery.is_some()
             );
 
             #[cfg(target_os = "windows")]
@@ -256,93 +384,335 @@ async fn main() -> Result<()> {
             #[cfg(target_os = "windows")]
             {
                 let pipe_name = connect_ipc::win_pipe::current_pipe_name();
-                let port = local_addr.port();
                 let name_c = name.clone();
                 let dev_id_c = dev_id.clone();
+                let store_c = store.clone();
+                let sessions_c = sessions.clone();
+                let vis_c = visibility.clone();
+                let disc_c = discovery.clone();
+                let shutdown_c = shutdown.clone();
+                let hint_c = dev_id[..dev_id.len().min(12)].to_string();
+
                 std::thread::Builder::new()
                     .name("easyconnect-ipc".into())
                     .spawn(move || {
-                        let _ =
-                            connect_ipc::win_pipe::serve_pipe(pipe_name, move |req| match req {
-                                IpcRequest::Ping => IpcResponse::Pong {
-                                    version: IPC_VERSION,
-                                },
-                                IpcRequest::Status => IpcResponse::Status {
-                                    version: IPC_VERSION,
-                                    device_id: dev_id_c.clone(),
-                                    device_name: name_c.clone(),
-                                    visibility: Visibility::Trusted,
-                                    trusted_count,
-                                    listening_port: Some(port),
-                                },
-                                IpcRequest::ListPeers => IpcResponse::Peers { peers: vec![] },
-                                IpcRequest::Stop => IpcResponse::Stopping,
-                            });
+                        let _ = connect_ipc::win_pipe::serve_pipe(pipe_name, move |req| {
+                            handle_ipc(
+                                req,
+                                &dev_id_c,
+                                &name_c,
+                                port,
+                                &store_c,
+                                &sessions_c,
+                                &vis_c,
+                                &disc_c,
+                                &hint_c,
+                                &shutdown_c,
+                            )
+                        });
                     })?;
             }
 
             loop {
                 tokio::select! {
                     _ = tokio::signal::ctrl_c() => {
-                        println!("Stopping EasyConnect agent.");
+                        println!("Stopping EasyConnect agent (Ctrl+C).");
+                        break;
+                    }
+                    _ = shutdown.notified() => {
+                        println!("Stopping EasyConnect agent (IPC stop).");
                         break;
                     }
                     incoming = ep.accept() => {
                         let Some(Ok((conn, peer_fp))) = incoming else { continue };
-                        let Ok(trusted) = store.is_trusted_fingerprint(&peer_fp) else { continue };
+                        let vis_now = *visibility.lock().unwrap_or_else(|e| e.into_inner());
+                        if vis_now == Visibility::Off {
+                            conn.close(2u32.into(), b"visibility off");
+                            continue;
+                        }
+                        let peer_id = peer_fp.device_id();
+                        let trusted = store
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_trusted_fingerprint(&peer_fp)
+                            .unwrap_or(false);
                         if !trusted {
                             conn.close(2u32.into(), b"untrusted peer");
                             continue;
                         }
+
+                        sessions.register(peer_id.clone(), conn.clone());
                         let inbox_c = inbox.clone();
+                        let store_c = store.clone();
+                        let sessions_c = sessions.clone();
                         tokio::spawn(async move {
-                            match transfer_wire::receive_transfer(&conn, &peer_fp, &inbox_c, |offer| {
-                                println!("Accepted transfer {} ({} bytes, {} items)", offer.transfer_id, offer.total_bytes, offer.items.len());
+                            let res = transfer_wire::receive_transfer(&conn, &peer_fp, &inbox_c, |offer| {
+                                println!(
+                                    "Accepted transfer {} ({} bytes, {} items) from {peer_id}",
+                                    offer.transfer_id,
+                                    offer.total_bytes,
+                                    offer.items.len()
+                                );
                                 true
-                            }).await {
-                                Ok((tx, bytes, count)) => println!("Received {tx}: {bytes} bytes in {count} item(s)"),
-                                Err(e) => tracing::warn!("transfer failed: {e}"),
+                            })
+                            .await;
+                            match &res {
+                                Ok((tx, bytes, count)) => {
+                                    println!("Received {tx}: {bytes} bytes in {count} item(s)");
+                                    if let Ok(db) = store_c.lock() {
+                                        let _ = db.clear_journal(tx);
+                                        let _ = db.record_transfer(&TransferHistoryRecord {
+                                            transfer_id: tx.clone(),
+                                            peer_id: peer_id.to_string(),
+                                            direction: "receive".into(),
+                                            total_bytes: *bytes,
+                                            item_count: *count as u32,
+                                            status: "ok".into(),
+                                            error: None,
+                                            completed_at_unix: now_unix(),
+                                        });
+                                    }
+                                }
+                                Err(e) => {
+                                    tracing::warn!("transfer failed: {e}");
+                                    if let Ok(db) = store_c.lock() {
+                                        let _ = db.record_transfer(&TransferHistoryRecord {
+                                            transfer_id: format!("rx-err-{}", now_unix()),
+                                            peer_id: peer_id.to_string(),
+                                            direction: "receive".into(),
+                                            total_bytes: 0,
+                                            item_count: 0,
+                                            status: "failed".into(),
+                                            error: Some(e.to_string()),
+                                            completed_at_unix: now_unix(),
+                                        });
+                                    }
+                                }
                             }
                             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+                            sessions_c.unregister(&peer_id, &conn);
                         });
                     }
                 }
             }
+            sessions.close_all(b"agent stopping");
+            if let Some(disc_arc) = discovery
+                && let Ok(disc) = Arc::try_unwrap(disc_arc)
+                && let Ok(svc) = disc.into_inner()
+            {
+                svc.shutdown();
+            }
             ep.close();
         }
-        "ipc-ping" => {
-            #[cfg(target_os = "windows")]
-            {
-                let name = connect_ipc::win_pipe::current_pipe_name();
-                let resp = connect_ipc::win_pipe::send_request(
-                    &name,
-                    &IpcRequest::Status,
-                    Duration::from_secs(2),
-                )?;
-                println!("{}", serde_json::to_string_pretty(&resp)?);
-            }
-            #[cfg(not(target_os = "windows"))]
-            anyhow::bail!("Windows named-pipe IPC is only available on Windows");
+        "ipc-ping" => send_and_print_ipc(IpcRequest::Status)?,
+        "ipc-peers" => send_and_print_ipc(IpcRequest::ListPeers)?,
+        "ipc-history" => {
+            let limit = arg_value(&args, "--limit")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(20);
+            send_and_print_ipc(IpcRequest::History { limit })?;
         }
+        "ipc-revoke" => {
+            let id = args
+                .get(1)
+                .context("usage: easyconnect-agent ipc-revoke <device-id>")?;
+            send_and_print_ipc(IpcRequest::Revoke {
+                device_id: id.clone(),
+            })?;
+        }
+        "stop" => send_and_print_ipc(IpcRequest::Stop)?,
         _ => {
             println!("EasyConnect agent (easyconnect/1)");
             println!("Commands:");
             println!("  init --name <name>               Create DPAPI-protected local identity");
             println!("  status                           Show identity and trust status");
             println!("  devices                          List trusted/revoked peers");
-            println!("  revoke <device-id>               Revoke a trusted peer");
+            println!("  history [--limit N]              Show transfer history from SQLite");
+            println!("  permissions <device-id>          Show capability grants for a peer");
+            println!("  set-permission <id> <cap> <dec>  Set deny|prompt|allow for a capability");
+            println!("  revoke <device-id>               Revoke a trusted peer offline");
             println!("  themes                           List EasyShell-compatible theme presets");
             println!("  pair-invite [--bind ip:port]     Generate single-use QR invite and wait");
             println!("  pair-join '<qr-json>'            Pair using scanned QR invite");
-            println!("  listen [--bind ip:port] [--inbox dir]  Accept transfers & serve IPC");
+            println!(
+                "  listen [--bind ip:port] [--inbox dir] [--visibility off|trusted|pairing] [--no-mdns]"
+            );
             println!("  send --to ip:port --peer id --file path  Send verified file/folder");
-            println!("  ipc-ping                         Query running local agent via named pipe");
+            println!("  ipc-ping | ipc-peers | ipc-history | ipc-revoke <id> | stop");
             println!("Global flags:");
             println!("  --state-dir <path>               Override default state directory");
         }
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn handle_ipc(
+    req: IpcRequest,
+    dev_id: &str,
+    dev_name: &str,
+    port: u16,
+    store: &Arc<Mutex<Store>>,
+    sessions: &Arc<SessionCoordinator>,
+    visibility: &Arc<Mutex<Visibility>>,
+    discovery: &Option<Arc<Mutex<DiscoveryService>>>,
+    mdns_hint: &str,
+    shutdown: &Arc<tokio::sync::Notify>,
+) -> IpcResponse {
+    match req {
+        IpcRequest::Ping => IpcResponse::Pong {
+            version: IPC_VERSION,
+        },
+        IpcRequest::Status => {
+            let trusted_count = store
+                .lock()
+                .ok()
+                .and_then(|db| db.list_trusted_peers().ok())
+                .map(|p| p.into_iter().filter(|r| !r.revoked).count())
+                .unwrap_or(0);
+            let vis = *visibility.lock().unwrap_or_else(|e| e.into_inner());
+            IpcResponse::Status {
+                version: IPC_VERSION,
+                device_id: dev_id.to_string(),
+                device_name: dev_name.to_string(),
+                visibility: vis,
+                trusted_count,
+                active_sessions: sessions.active_peer_count(),
+                listening_port: Some(port),
+            }
+        }
+        IpcRequest::ListPeers => {
+            let peers = store
+                .lock()
+                .ok()
+                .and_then(|db| db.list_trusted_peers().ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| PeerSummary {
+                    online: !p.revoked && sessions.is_online(&p.device_id),
+                    trusted: !p.revoked,
+                    id: p.device_id,
+                    name: p.name,
+                    os: p.os,
+                    last_seen_unix: p.last_seen_unix,
+                })
+                .collect();
+            IpcResponse::Peers { peers }
+        }
+        IpcRequest::History { limit } => {
+            let items = store
+                .lock()
+                .ok()
+                .and_then(|db| db.list_history(limit.min(500)).ok())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|r| TransferHistoryItem {
+                    transfer_id: r.transfer_id,
+                    peer_id: r.peer_id,
+                    direction: r.direction,
+                    total_bytes: r.total_bytes,
+                    item_count: r.item_count,
+                    status: r.status,
+                    error: r.error,
+                    completed_at_unix: r.completed_at_unix,
+                })
+                .collect();
+            IpcResponse::History { items }
+        }
+        IpcRequest::Revoke { device_id } => match DeviceId::parse(&device_id) {
+            Ok(id) => {
+                let removed = store
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.revoke_peer(&id).ok())
+                    .unwrap_or(false);
+                let killed = sessions.revoke_and_close(&id);
+                IpcResponse::Ok {
+                    message: format!("revoked={removed}, closed_sessions={killed}"),
+                }
+            }
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::GetPermissions { device_id } => match DeviceId::parse(&device_id) {
+            Ok(id) => {
+                let entries = store
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.get_policy(&id).ok())
+                    .map(|p| {
+                        p.iter()
+                            .map(|(&capability, &decision)| PermissionEntry {
+                                capability,
+                                decision,
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                IpcResponse::Permissions {
+                    device_id: id.to_string(),
+                    entries,
+                }
+            }
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::SetPermission {
+            device_id,
+            capability,
+            decision,
+        } => match DeviceId::parse(&device_id) {
+            Ok(id) => match store
+                .lock()
+                .ok()
+                .and_then(|db| db.set_permission(&id, capability, decision).ok())
+            {
+                Some(()) => IpcResponse::Ok {
+                    message: format!("{} -> {:?}", capability.as_str(), decision),
+                },
+                None => IpcResponse::Error {
+                    message: "failed to update permission".into(),
+                },
+            },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+        IpcRequest::SetVisibility { visibility: next } => {
+            *visibility.lock().unwrap_or_else(|e| e.into_inner()) = next;
+            if let Some(disc) = discovery
+                && let Ok(mut svc) = disc.lock()
+            {
+                let _ = svc.advertise(mdns_hint, port, next);
+            }
+            IpcResponse::Ok {
+                message: format!("visibility={next:?}"),
+            }
+        }
+        IpcRequest::Stop => {
+            shutdown.notify_waiters();
+            IpcResponse::Stopping
+        }
+    }
+}
+
+fn send_and_print_ipc(req: IpcRequest) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        let name = connect_ipc::win_pipe::current_pipe_name();
+        let resp = connect_ipc::win_pipe::send_request(&name, &req, Duration::from_secs(2))?;
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = req;
+        bail!("Windows named-pipe IPC is only available on Windows")
+    }
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
