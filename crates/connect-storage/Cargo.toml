@@ -1,0 +1,18 @@
+[package]
+name = "connect-storage"
+description = "Bundled SQLite persistence for EasyConnect settings, trusted peers, permissions, and transfer journal."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+connect-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

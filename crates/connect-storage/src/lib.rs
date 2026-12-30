@@ -1,0 +1,462 @@
+//! Local SQLite persistence for trusted peers, permission grants, settings, and transfer journals.
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use connect_core::{
+    Capability, ConnectError, DeviceId, DeviceOs, Fingerprint, PermissionDecision,
+    PermissionPolicy, Result,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+/// Persisted record for a paired peer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPeerRecord {
+    pub device_id: DeviceId,
+    pub name: String,
+    pub os: DeviceOs,
+    pub fingerprint: Fingerprint,
+    pub paired_at_unix: i64,
+    pub last_seen_unix: Option<i64>,
+    pub revoked: bool,
+}
+
+/// Persisted transfer history row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferHistoryRecord {
+    pub transfer_id: String,
+    pub peer_id: String,
+    pub direction: String,
+    pub total_bytes: u64,
+    pub item_count: u32,
+    pub status: String,
+    pub error: Option<String>,
+    pub completed_at_unix: i64,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path).map_err(map_db)?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory().map_err(map_db)?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn
+            .execute_batch(
+                "
+                PRAGMA journal_mode = WAL;
+                PRAGMA foreign_keys = ON;
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS trusted_peers (
+                    device_id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    os TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL UNIQUE,
+                    paired_at_unix INTEGER NOT NULL,
+                    last_seen_unix INTEGER,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS peer_permissions (
+                    device_id TEXT NOT NULL,
+                    capability TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    PRIMARY KEY (device_id, capability),
+                    FOREIGN KEY (device_id) REFERENCES trusted_peers(device_id) ON DELETE CASCADE
+                );
+
+                CREATE TABLE IF NOT EXISTS transfer_journal (
+                    transfer_id TEXT NOT NULL,
+                    item_index INTEGER NOT NULL,
+                    rel_path TEXT NOT NULL,
+                    expected_size INTEGER NOT NULL,
+                    received_bytes INTEGER NOT NULL DEFAULT 0,
+                    staging_path TEXT NOT NULL,
+                    updated_at_unix INTEGER NOT NULL,
+                    PRIMARY KEY (transfer_id, item_index)
+                );
+
+                CREATE TABLE IF NOT EXISTS transfer_history (
+                    transfer_id TEXT PRIMARY KEY,
+                    peer_id TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    item_count INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    error TEXT,
+                    completed_at_unix INTEGER NOT NULL
+                );
+                ",
+            )
+            .map_err(map_db)
+    }
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(map_db)
+    }
+
+    /// Persist a newly paired peer with minimal default-deny permissions.
+    pub fn add_trusted_peer(
+        &self,
+        device_id: &DeviceId,
+        name: &str,
+        os: DeviceOs,
+        fingerprint: &Fingerprint,
+    ) -> Result<()> {
+        let os_str = serde_json::to_string(&os)
+            .unwrap_or_else(|_| "\"unknown\"".into())
+            .trim_matches('"')
+            .to_string();
+        let now = now_unix();
+        self.conn
+            .execute(
+                "INSERT INTO trusted_peers (device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, revoked)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0)
+                 ON CONFLICT(device_id) DO UPDATE SET
+                   name = excluded.name,
+                   os = excluded.os,
+                   fingerprint = excluded.fingerprint,
+                   revoked = 0,
+                   last_seen_unix = excluded.last_seen_unix",
+                params![device_id.as_str(), name, os_str, fingerprint.as_str(), now],
+            )
+            .map_err(map_db)?;
+
+        let policy = PermissionPolicy::minimal_after_pairing();
+        for (&cap, &decision) in policy.iter() {
+            self.set_permission(device_id, cap, decision)?;
+        }
+        Ok(())
+    }
+
+    pub fn get_peer(&self, device_id: &DeviceId) -> Result<Option<TrustedPeerRecord>> {
+        self.conn
+            .query_row(
+                "SELECT device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, revoked
+                 FROM trusted_peers WHERE device_id = ?1",
+                params![device_id.as_str()],
+                row_to_peer,
+            )
+            .optional()
+            .map_err(map_db)
+    }
+
+    pub fn is_trusted_fingerprint(&self, fingerprint: &Fingerprint) -> Result<bool> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(1) FROM trusted_peers WHERE fingerprint = ?1 AND revoked = 0",
+                params![fingerprint.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(map_db)?;
+        Ok(count > 0)
+    }
+
+    pub fn list_trusted_peers(&self) -> Result<Vec<TrustedPeerRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, revoked
+                 FROM trusted_peers ORDER BY paired_at_unix DESC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt.query_map([], row_to_peer).map_err(map_db)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_db)?);
+        }
+        Ok(out)
+    }
+
+    pub fn revoke_peer(&self, device_id: &DeviceId) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute(
+                "UPDATE trusted_peers SET revoked = 1 WHERE device_id = ?1",
+                params![device_id.as_str()],
+            )
+            .map_err(map_db)?;
+        self.conn
+            .execute(
+                "DELETE FROM peer_permissions WHERE device_id = ?1",
+                params![device_id.as_str()],
+            )
+            .map_err(map_db)?;
+        Ok(changed > 0)
+    }
+
+    pub fn set_permission(
+        &self,
+        device_id: &DeviceId,
+        capability: Capability,
+        decision: PermissionDecision,
+    ) -> Result<()> {
+        let dec_str = serde_json::to_string(&decision)
+            .unwrap_or_else(|_| "\"deny\"".into())
+            .trim_matches('"')
+            .to_string();
+        self.conn
+            .execute(
+                "INSERT INTO peer_permissions (device_id, capability, decision)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(device_id, capability) DO UPDATE SET decision = excluded.decision",
+                params![device_id.as_str(), capability.as_str(), dec_str],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
+    pub fn get_policy(&self, device_id: &DeviceId) -> Result<PermissionPolicy> {
+        let mut policy = PermissionPolicy::minimal_after_pairing();
+        let mut stmt = self
+            .conn
+            .prepare("SELECT capability, decision FROM peer_permissions WHERE device_id = ?1")
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![device_id.as_str()], |row| {
+                let cap_s: String = row.get(0)?;
+                let dec_s: String = row.get(1)?;
+                Ok((cap_s, dec_s))
+            })
+            .map_err(map_db)?;
+        for r in rows {
+            let (cap_s, dec_s) = r.map_err(map_db)?;
+            if let (Ok(cap), Ok(dec)) = (
+                serde_json::from_str::<Capability>(&format!("\"{cap_s}\"")),
+                serde_json::from_str::<PermissionDecision>(&format!("\"{dec_s}\"")),
+            ) {
+                policy.set(cap, dec);
+            }
+        }
+        Ok(policy)
+    }
+
+    pub fn upsert_journal_entry(
+        &self,
+        transfer_id: &str,
+        item_index: u32,
+        rel_path: &str,
+        expected_size: u64,
+        received_bytes: u64,
+        staging_path: &str,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO transfer_journal
+                 (transfer_id, item_index, rel_path, expected_size, received_bytes, staging_path, updated_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(transfer_id, item_index) DO UPDATE SET
+                   received_bytes = excluded.received_bytes,
+                   staging_path = excluded.staging_path,
+                   updated_at_unix = excluded.updated_at_unix",
+                params![
+                    transfer_id,
+                    item_index,
+                    rel_path,
+                    expected_size as i64,
+                    received_bytes as i64,
+                    staging_path,
+                    now_unix()
+                ],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
+    pub fn journal_received_bytes(&self, transfer_id: &str, item_index: u32) -> Result<Option<u64>> {
+        self.conn
+            .query_row(
+                "SELECT received_bytes FROM transfer_journal WHERE transfer_id = ?1 AND item_index = ?2",
+                params![transfer_id, item_index],
+                |row| row.get::<_, i64>(0).map(|v| v.max(0) as u64),
+            )
+            .optional()
+            .map_err(map_db)
+    }
+
+    pub fn clear_journal(&self, transfer_id: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "DELETE FROM transfer_journal WHERE transfer_id = ?1",
+                params![transfer_id],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
+    pub fn record_transfer(&self, rec: &TransferHistoryRecord) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO transfer_history
+                 (transfer_id, peer_id, direction, total_bytes, item_count, status, error, completed_at_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    rec.transfer_id,
+                    rec.peer_id,
+                    rec.direction,
+                    rec.total_bytes as i64,
+                    rec.item_count,
+                    rec.status,
+                    rec.error,
+                    rec.completed_at_unix
+                ],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
+    pub fn list_history(&self, limit: usize) -> Result<Vec<TransferHistoryRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT transfer_id, peer_id, direction, total_bytes, item_count, status, error, completed_at_unix
+                 FROM transfer_history ORDER BY completed_at_unix DESC LIMIT ?1",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(TransferHistoryRecord {
+                    transfer_id: row.get(0)?,
+                    peer_id: row.get(1)?,
+                    direction: row.get(2)?,
+                    total_bytes: row.get::<_, i64>(3)?.max(0) as u64,
+                    item_count: row.get(4)?,
+                    status: row.get(5)?,
+                    error: row.get(6)?,
+                    completed_at_unix: row.get(7)?,
+                })
+            })
+            .map_err(map_db)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(map_db)?);
+        }
+        Ok(out)
+    }
+}
+
+fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedPeerRecord> {
+    let id_s: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let os_s: String = row.get(2)?;
+    let fp_s: String = row.get(3)?;
+    let paired_at_unix: i64 = row.get(4)?;
+    let last_seen_unix: Option<i64> = row.get(5)?;
+    let revoked_i: i64 = row.get(6)?;
+    let device_id = DeviceId::parse(&id_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let fingerprint = Fingerprint::parse(&fp_s).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let os = serde_json::from_str::<DeviceOs>(&format!("\"{os_s}\"")).unwrap_or_default();
+    Ok(TrustedPeerRecord {
+        device_id,
+        name,
+        os,
+        fingerprint,
+        paired_at_unix,
+        last_seen_unix,
+        revoked: revoked_i != 0,
+    })
+}
+
+fn map_db(err: rusqlite::Error) -> ConnectError {
+    ConnectError::Storage(err.to_string())
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peer_permissions_revocation_and_journal() {
+        let store = Store::open_in_memory().unwrap();
+        let fp = Fingerprint::from_digest_bytes(&[0x33; 32]).unwrap();
+        let id = fp.device_id();
+
+        store
+            .add_trusted_peer(&id, "Laptop", DeviceOs::Windows, &fp)
+            .unwrap();
+        assert!(store.is_trusted_fingerprint(&fp).unwrap());
+
+        let policy = store.get_policy(&id).unwrap();
+        assert_eq!(
+            policy.decision(Capability::ClipboardReceive),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            policy.decision(Capability::TransferReceive),
+            PermissionDecision::Prompt
+        );
+
+        store
+            .set_permission(&id, Capability::ClipboardReceive, PermissionDecision::Allow)
+            .unwrap();
+        assert_eq!(
+            store
+                .get_policy(&id)
+                .unwrap()
+                .decision(Capability::ClipboardReceive),
+            PermissionDecision::Allow
+        );
+
+        store
+            .upsert_journal_entry("tx1", 0, "video.mp4", 1000, 256, "video.mp4.ecpart")
+            .unwrap();
+        assert_eq!(store.journal_received_bytes("tx1", 0).unwrap(), Some(256));
+        store.clear_journal("tx1").unwrap();
+        assert_eq!(store.journal_received_bytes("tx1", 0).unwrap(), None);
+
+        assert!(store.revoke_peer(&id).unwrap());
+        assert!(!store.is_trusted_fingerprint(&fp).unwrap());
+    }
+}

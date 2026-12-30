@@ -3,6 +3,8 @@ resolver = "3"
 members = [
     "crates/connect-core",
     "crates/connect-protocol",
+    "crates/connect-identity",
+    "crates/connect-storage",
 ]
 
 [workspace.package]
