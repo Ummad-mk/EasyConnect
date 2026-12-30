@@ -1,0 +1,16 @@
+[package]
+name = "connect-clipboard"
+description = "Universal clipboard event model, loop prevention, TTL expiry, and permission enforcement for EasyConnect."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+blake3.workspace = true
+connect-core.workspace = true
+connect-protocol.workspace = true
+ring.workspace = true
+serde.workspace = true

@@ -7,6 +7,7 @@ members = [
     "crates/connect-storage",
     "crates/connect-transfer",
     "crates/connect-transport",
+    "crates/connect-clipboard",
     "crates/connect-theme",
     "crates/connect-ipc",
     "crates/connect-agent",
@@ -27,6 +28,7 @@ connect-protocol = { path = "crates/connect-protocol" }
 connect-identity = { path = "crates/connect-identity" }
 connect-storage = { path = "crates/connect-storage" }
 connect-transport = { path = "crates/connect-transport" }
+connect-clipboard = { path = "crates/connect-clipboard" }
 connect-transfer = { path = "crates/connect-transfer" }
 connect-theme = { path = "crates/connect-theme" }
 connect-ipc = { path = "crates/connect-ipc" }
