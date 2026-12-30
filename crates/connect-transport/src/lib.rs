@@ -2,8 +2,11 @@
 
 pub mod discovery;
 pub mod pairing;
+pub mod session;
 pub mod tls;
 pub mod transfer_wire;
+
+pub use session::SessionCoordinator;
 
 use std::net::SocketAddr;
 use std::sync::Arc;

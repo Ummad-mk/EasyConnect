@@ -4,11 +4,31 @@
 //! user SID, SYSTEM, and Administrators with `PIPE_REJECT_REMOTE_CLIENTS`. Never exposes
 //! private keys or arbitrary remote commands.
 
-use connect_core::{PeerSummary, Visibility};
+use connect_core::{Capability, PeerSummary, PermissionDecision, Visibility};
 use serde::{Deserialize, Serialize};
 
 pub const IPC_VERSION: u32 = 1;
 pub const MAX_IPC_MESSAGE: usize = 1 << 20;
+
+/// Summary of a completed or failed transfer returned over local IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferHistoryItem {
+    pub transfer_id: String,
+    pub peer_id: String,
+    pub direction: String,
+    pub total_bytes: u64,
+    pub item_count: u32,
+    pub status: String,
+    pub error: Option<String>,
+    pub completed_at_unix: i64,
+}
+
+/// A single capability grant returned over local IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PermissionEntry {
+    pub capability: Capability,
+    pub decision: PermissionDecision,
+}
 
 /// Requests sent by local EasySystem clients to `connect-agent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -17,6 +37,23 @@ pub enum IpcRequest {
     Ping,
     Status,
     ListPeers,
+    History {
+        limit: usize,
+    },
+    Revoke {
+        device_id: String,
+    },
+    GetPermissions {
+        device_id: String,
+    },
+    SetPermission {
+        device_id: String,
+        capability: Capability,
+        decision: PermissionDecision,
+    },
+    SetVisibility {
+        visibility: Visibility,
+    },
     Stop,
 }
 
@@ -33,10 +70,21 @@ pub enum IpcResponse {
         device_name: String,
         visibility: Visibility,
         trusted_count: usize,
+        active_sessions: usize,
         listening_port: Option<u16>,
     },
     Peers {
         peers: Vec<PeerSummary>,
+    },
+    History {
+        items: Vec<TransferHistoryItem>,
+    },
+    Permissions {
+        device_id: String,
+        entries: Vec<PermissionEntry>,
+    },
+    Ok {
+        message: String,
     },
     Stopping,
     Error {
@@ -346,6 +394,25 @@ mod tests {
             owner_sddl("S-1-5-21-123"),
             "D:P(A;;GA;;;S-1-5-21-123)(A;;GA;;;SY)(A;;GA;;;BA)"
         );
+    }
+
+    #[test]
+    fn ipc_extended_messages_round_trip() {
+        let req = IpcRequest::SetPermission {
+            device_id: "0123456789abcdef0123".into(),
+            capability: Capability::ClipboardReceive,
+            decision: PermissionDecision::Allow,
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        let parsed: IpcRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, req);
+
+        let vis = IpcRequest::SetVisibility {
+            visibility: Visibility::Off,
+        };
+        let parsed_vis: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&vis).unwrap()).unwrap();
+        assert_eq!(parsed_vis, vis);
     }
 
     #[cfg(target_os = "windows")]
