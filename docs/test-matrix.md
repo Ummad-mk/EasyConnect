@@ -1,0 +1,24 @@
+# EasyConnect Test Matrix
+
+## Automated Tests (CI / Local Cargo)
+
+| Area | Coverage |
+|---|---|
+| `connect-core` | DeviceId validation, permission default-deny policy, connection FSM transitions, backoff bounds |
+| `connect-protocol` | Frame round-trip, oversized frame rejection before allocation, untrusted hello cap, version mismatch |
+| `connect-identity` | Identity persistence, Windows DPAPI seal/unseal round-trip, QR invite serialize/parse, expiry & replay rejection |
+| `connect-storage` | SQLite schema init, trust CRUD, permission grant updates, revocation, transfer journal persistence & resume lookup |
+| `connect-transfer` | Relative path validator (traversal, UNC, drive letter, reserved names, ADS, control chars, case collisions), `.ecpart` staging, BLAKE3 verification, collision numbering |
+| `connect-theme` | All EasyShell theme presets resolve valid palettes, opacity clamping, dark/light flags |
+| `connect-ipc` | Pipe name scoping by user/session, SDDL generation, request/response loopback |
+| `connect-testkit` | End-to-end two-peer QUIC/mTLS 1.3 loopback: valid QR pairing, wrong fingerprint rejection, replayed/expired invite rejection, mid-session revocation, bidirectional file transfer, zero-byte file, corrupt hash rejection, resume from partial `.ecpart` |
+
+## Physical Hardware Tests (Owner Verification Required)
+
+| Scenario | Expected Result | Status |
+|---|---|---|
+| Two Windows PCs on home Wi-Fi (no internet) | Pair, reconnect, transfer verified files | Pending hardware |
+| Guest Wi-Fi / multicast blocked | Manual endpoint fallback or clear error | Pending hardware |
+| Sleep/wake (1, 5, 20, 30, 60 min) | No duplicate instances, no EasyShell freeze, clean reconnect | Pending hardware |
+| Multi-GB file (>4 GB) | Bounded RAM, resumable, verified BLAKE3 | Pending hardware |
+| Windows ↔ Android on LAN | Bidirectional pairing & transfer | Pending Android SDK & device |
