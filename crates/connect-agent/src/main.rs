@@ -49,7 +49,9 @@ async fn main() -> Result<()> {
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let cmd = args.first().map(String::as_str).unwrap_or("help");
-    let state_dir = default_state_dir();
+    let state_dir = arg_value(&args, "--state-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir);
 
     match cmd {
         "init" => {
@@ -301,6 +303,7 @@ async fn main() -> Result<()> {
                                 Ok((tx, bytes, count)) => println!("Received {tx}: {bytes} bytes in {count} item(s)"),
                                 Err(e) => tracing::warn!("transfer failed: {e}"),
                             }
+                            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
                         });
                     }
                 }
@@ -334,6 +337,8 @@ async fn main() -> Result<()> {
             println!("  listen [--bind ip:port] [--inbox dir]  Accept transfers & serve IPC");
             println!("  send --to ip:port --peer id --file path  Send verified file/folder");
             println!("  ipc-ping                         Query running local agent via named pipe");
+            println!("Global flags:");
+            println!("  --state-dir <path>               Override default state directory");
         }
     }
 
