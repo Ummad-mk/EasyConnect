@@ -107,7 +107,8 @@ pub async fn send_transfer(
     match read_frame::<_, Message>(&mut ctrl_recv, MAX_CONTROL_FRAME).await? {
         Message::TransferOutcome(out) if out.ok => Ok(()),
         Message::TransferOutcome(out) => Err(ConnectError::Transport(
-            out.error.unwrap_or_else(|| "receiver rejected transfer".into()),
+            out.error
+                .unwrap_or_else(|| "receiver rejected transfer".into()),
         )),
         other => Err(ConnectError::Protocol(format!(
             "unexpected transfer outcome: {other:?}"
@@ -139,7 +140,8 @@ where
         }
     };
 
-    let total_bytes = match validate_manifest(&offer.items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES) {
+    let total_bytes = match validate_manifest(&offer.items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)
+    {
         Ok(b) => b,
         Err(e) => {
             let _ = write_frame(
@@ -156,24 +158,24 @@ where
         }
     };
 
-    if let Some(avail) = available_disk_bytes(dest_root) {
-        if avail < total_bytes {
-            let err = ConnectError::InsufficientSpace {
-                needed: total_bytes,
-                available: avail,
-            };
-            let _ = write_frame(
-                &mut ctrl_send,
-                &Message::TransferReject(TransferReject {
-                    transfer_id: offer.transfer_id.clone(),
-                    reason: err.to_string(),
-                }),
-                MAX_CONTROL_FRAME,
-            )
-            .await;
-            let _ = ctrl_send.finish();
-            return Err(err);
-        }
+    if let Some(avail) = available_disk_bytes(dest_root)
+        && avail < total_bytes
+    {
+        let err = ConnectError::InsufficientSpace {
+            needed: total_bytes,
+            available: avail,
+        };
+        let _ = write_frame(
+            &mut ctrl_send,
+            &Message::TransferReject(TransferReject {
+                transfer_id: offer.transfer_id.clone(),
+                reason: err.to_string(),
+            }),
+            MAX_CONTROL_FRAME,
+        )
+        .await;
+        let _ = ctrl_send.finish();
+        return Err(err);
     }
 
     if !approve(&offer) {
@@ -231,7 +233,9 @@ where
             .get(hdr.item_index as usize)
             .ok_or_else(|| ConnectError::Protocol("invalid item index".into()))?;
         if item.dir {
-            return Err(ConnectError::Protocol("file stream targets directory".into()));
+            return Err(ConnectError::Protocol(
+                "file stream targets directory".into(),
+            ));
         }
         let rel = validate_relative_path(&item.path)?;
         let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
@@ -240,6 +244,7 @@ where
         }
         let mut file = tokio::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(&stage)
             .await?;
@@ -263,7 +268,9 @@ where
             received = received.saturating_add(n as u64);
             if received > item.size {
                 let _ = tokio::fs::remove_file(&stage).await;
-                return Err(ConnectError::QuotaExceeded("file exceeded offered size".into()));
+                return Err(ConnectError::QuotaExceeded(
+                    "file exceeded offered size".into(),
+                ));
             }
             file.write_all(&buf[..n]).await?;
         }

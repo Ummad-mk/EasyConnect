@@ -37,12 +37,12 @@ impl DiscoveryService {
             .name("easyconnect-mdns".into())
             .spawn(move || {
                 while let Ok(event) = rx.recv() {
-                    if let ServiceEvent::ServiceResolved(info) = event {
-                        if let Some(peer) = parse_info(&info) {
-                            if tx.try_send(peer).is_err() && tx.is_closed() {
-                                break;
-                            }
-                        }
+                    if let ServiceEvent::ServiceResolved(info) = event
+                        && let Some(peer) = parse_info(&info)
+                        && tx.try_send(peer).is_err()
+                        && tx.is_closed()
+                    {
+                        break;
                     }
                 }
             })

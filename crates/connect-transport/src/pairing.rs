@@ -193,13 +193,7 @@ where
         }
     };
 
-    let code = tls::pairing_code(
-        conn,
-        &invite.invite_id,
-        &invite.nonce,
-        initiator_fp,
-        my_fp,
-    )?;
+    let code = tls::pairing_code(conn, &invite.invite_id, &invite.nonce, initiator_fp, my_fp)?;
     let peer_name = normalize_device_name(&pair_req.display_name);
     let user_ok = confirm(&code, &peer_name);
 

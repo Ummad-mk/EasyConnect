@@ -167,13 +167,21 @@ mod tests {
         reg.register(invite.clone());
 
         // Wrong nonce rejected without consuming.
-        assert!(reg.verify_and_consume(&invite.invite_id, &"0".repeat(64)).is_err());
+        assert!(
+            reg.verify_and_consume(&invite.invite_id, &"0".repeat(64))
+                .is_err()
+        );
 
         // Valid first use succeeds.
-        assert!(reg.verify_and_consume(&invite.invite_id, &invite.nonce).is_ok());
+        assert!(
+            reg.verify_and_consume(&invite.invite_id, &invite.nonce)
+                .is_ok()
+        );
 
         // Replay must be rejected.
-        let err = reg.verify_and_consume(&invite.invite_id, &invite.nonce).unwrap_err();
+        let err = reg
+            .verify_and_consume(&invite.invite_id, &invite.nonce)
+            .unwrap_err();
         assert!(matches!(err, ConnectError::InviteReplayed));
     }
 
@@ -185,7 +193,9 @@ mod tests {
         invite.expires_at_unix = now_unix() - 1;
         let mut reg = InviteRegistry::default();
         reg.active.insert(invite.invite_id.clone(), invite.clone());
-        let err = reg.verify_and_consume(&invite.invite_id, &invite.nonce).unwrap_err();
+        let err = reg
+            .verify_and_consume(&invite.invite_id, &invite.nonce)
+            .unwrap_err();
         assert!(matches!(err, ConnectError::InviteExpired));
     }
 }

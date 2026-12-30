@@ -48,7 +48,7 @@ impl KeyStore for DpapiKeyStore {
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
         };
 
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(plaintext.len())
                 .map_err(|_| ConnectError::KeyStore("key material too large".into()))?,
             pbData: plaintext.as_ptr().cast_mut(),
@@ -58,7 +58,7 @@ impl KeyStore for DpapiKeyStore {
         // `output.pbData` is freed via `LocalFree` after copying.
         unsafe {
             CryptProtectData(
-                &mut input,
+                &input,
                 None,
                 None,
                 None,
@@ -79,7 +79,7 @@ impl KeyStore for DpapiKeyStore {
             CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
         };
 
-        let mut input = CRYPT_INTEGER_BLOB {
+        let input = CRYPT_INTEGER_BLOB {
             cbData: u32::try_from(sealed.len())
                 .map_err(|_| ConnectError::KeyStore("sealed key too large".into()))?,
             pbData: sealed.as_ptr().cast_mut(),
@@ -89,7 +89,7 @@ impl KeyStore for DpapiKeyStore {
         // `output.pbData` is freed via `LocalFree` after copying.
         unsafe {
             CryptUnprotectData(
-                &mut input,
+                &input,
                 None,
                 None,
                 None,

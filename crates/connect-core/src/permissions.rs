@@ -115,12 +115,33 @@ mod tests {
     #[test]
     fn pairing_defaults_are_least_privilege() {
         let p = PermissionPolicy::minimal_after_pairing();
-        assert_eq!(p.decision(Capability::TransferReceive), PermissionDecision::Prompt);
-        assert_eq!(p.decision(Capability::TransferSend), PermissionDecision::Allow);
-        assert_eq!(p.decision(Capability::ClipboardReceive), PermissionDecision::Deny);
-        assert_eq!(p.decision(Capability::Notifications), PermissionDecision::Deny);
-        assert_eq!(p.decision(Capability::RemoteFilesRead), PermissionDecision::Deny);
-        assert_eq!(p.decision(Capability::RemoteInput), PermissionDecision::Deny);
-        assert_eq!(p.decision(Capability::RemoteActions), PermissionDecision::Deny);
+        assert_eq!(
+            p.decision(Capability::TransferReceive),
+            PermissionDecision::Prompt
+        );
+        assert_eq!(
+            p.decision(Capability::TransferSend),
+            PermissionDecision::Allow
+        );
+        assert_eq!(
+            p.decision(Capability::ClipboardReceive),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            p.decision(Capability::Notifications),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            p.decision(Capability::RemoteFilesRead),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            p.decision(Capability::RemoteInput),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            p.decision(Capability::RemoteActions),
+            PermissionDecision::Deny
+        );
     }
 }

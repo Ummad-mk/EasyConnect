@@ -75,7 +75,8 @@ pub fn available_disk_bytes(dir: &Path) -> Option<u64> {
     let mut wide: Vec<u16> = probe.as_os_str().encode_wide().collect();
     wide.push(0);
     let mut free_avail = 0u64;
-    let ok = unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None) };
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free_avail), None, None) };
     if ok.is_ok() { Some(free_avail) } else { None }
 }
 

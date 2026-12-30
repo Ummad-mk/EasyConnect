@@ -55,13 +55,13 @@ impl TransportEndpoint {
             .map_err(|_| ConnectError::Transport("connect timed out".into()))?
             .map_err(|e| ConnectError::Transport(format!("connect handshake: {e}")))?;
         let peer_fp = tls::peer_fingerprint(&conn)?;
-        if let Some(expected) = expected_fp {
-            if &peer_fp != expected {
-                conn.close(1u32.into(), b"fingerprint mismatch");
-                return Err(ConnectError::KeyMismatch {
-                    device_id: expected.device_id().to_string(),
-                });
-            }
+        if let Some(expected) = expected_fp
+            && &peer_fp != expected
+        {
+            conn.close(1u32.into(), b"fingerprint mismatch");
+            return Err(ConnectError::KeyMismatch {
+                device_id: expected.device_id().to_string(),
+            });
         }
         Ok((conn, peer_fp))
     }
@@ -71,12 +71,21 @@ impl TransportEndpoint {
         let incoming = self.endpoint.accept().await?;
         let conn = match incoming.await {
             Ok(c) => c,
-            Err(e) => return Some(Err(ConnectError::Transport(format!("accept handshake: {e}")))),
+            Err(e) => {
+                return Some(Err(ConnectError::Transport(format!(
+                    "accept handshake: {e}"
+                ))));
+            }
         };
         Some(tls::peer_fingerprint(&conn).map(|fp| (conn, fp)))
     }
 
     pub fn close(&self) {
         self.endpoint.close(0u32.into(), b"stopped");
+    }
+
+    /// Wait briefly for in-flight packets to be acknowledged before shutting down.
+    pub async fn wait_idle(&self) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
     }
 }

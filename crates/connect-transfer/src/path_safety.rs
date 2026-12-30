@@ -60,7 +60,10 @@ pub fn validate_relative_path(raw: &str) -> Result<String> {
                 "trailing dot or space in segment: {seg}"
             )));
         }
-        if seg.chars().any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*')) {
+        if seg
+            .chars()
+            .any(|c| matches!(c, '<' | '>' | '"' | '|' | '?' | '*'))
+        {
             return Err(ConnectError::UnsafePath(format!(
                 "illegal filename character in segment: {seg}"
             )));
@@ -154,7 +157,9 @@ pub fn collect_sources(paths: &[PathBuf]) -> Result<(Vec<TransferItem>, Vec<Opti
     for path in paths {
         let raw_name = path
             .file_name()
-            .ok_or_else(|| ConnectError::UnsafePath(format!("path has no name: {}", path.display())))?
+            .ok_or_else(|| {
+                ConnectError::UnsafePath(format!("path has no name: {}", path.display()))
+            })?
             .to_string_lossy()
             .to_string();
         let mut chosen = raw_name.clone();
@@ -172,7 +177,9 @@ pub fn collect_sources(paths: &[PathBuf]) -> Result<(Vec<TransferItem>, Vec<Opti
     }
 
     if items.is_empty() {
-        return Err(ConnectError::Protocol("no regular files or directories to send".into()));
+        return Err(ConnectError::Protocol(
+            "no regular files or directories to send".into(),
+        ));
     }
     Ok((items, sources))
 }
@@ -196,9 +203,7 @@ fn walk_source(
         .map(|d| d.as_millis() as i64);
 
     if meta.is_dir() {
-        let mut children: Vec<_> = std::fs::read_dir(path)?
-            .filter_map(|e| e.ok())
-            .collect();
+        let mut children: Vec<_> = std::fs::read_dir(path)?.filter_map(|e| e.ok()).collect();
         children.sort_by_key(|e| e.file_name());
         if children.is_empty() {
             items.push(TransferItem {

@@ -304,7 +304,11 @@ impl Store {
         Ok(())
     }
 
-    pub fn journal_received_bytes(&self, transfer_id: &str, item_index: u32) -> Result<Option<u64>> {
+    pub fn journal_received_bytes(
+        &self,
+        transfer_id: &str,
+        item_index: u32,
+    ) -> Result<Option<u64>> {
         self.conn
             .query_row(
                 "SELECT received_bytes FROM transfer_journal WHERE transfer_id = ?1 AND item_index = ?2",
