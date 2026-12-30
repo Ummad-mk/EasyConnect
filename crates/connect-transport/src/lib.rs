@@ -1,5 +1,6 @@
 //! Mutual TLS 1.3 QUIC transport, mDNS discovery, verified QR/nonce pairing, and streaming transfers.
 
+pub mod clipboard_wire;
 pub mod discovery;
 pub mod pairing;
 pub mod session;
