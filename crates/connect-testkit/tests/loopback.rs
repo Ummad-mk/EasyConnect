@@ -3,7 +3,8 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use connect_core::{ConnectError, DeviceOs};
+use connect_clipboard::{PendingClipboardQueue, build_text_event};
+use connect_core::{Capability, ConnectError, DeviceOs, PermissionDecision, PermissionPolicy};
 use connect_identity::{Identity, InviteRegistry, PairingInvite};
 use connect_protocol::{
     FileHeader, MAX_CONTROL_FRAME, MAX_FRAME, Message, TransferDone, TransferItem, TransferOffer,
@@ -11,7 +12,9 @@ use connect_protocol::{
 };
 use connect_storage::Store;
 use connect_transfer::{blake3_file, collect_sources, staging_path_for};
-use connect_transport::{SessionCoordinator, TransportEndpoint, pairing, transfer_wire};
+use connect_transport::{
+    SessionCoordinator, TransportEndpoint, clipboard_wire, pairing, transfer_wire,
+};
 
 #[tokio::test]
 async fn valid_pairing_produces_matching_code_and_rejects_replay() {
@@ -334,6 +337,80 @@ async fn mid_session_revocation_closes_active_connection() {
     assert!(close_reason.to_string().contains("revoked"));
     ep_b.close();
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn clipboard_denied_by_default_and_allowed_when_granted() {
+    let id_a = Arc::new(Identity::generate().unwrap());
+    let id_b = Arc::new(Identity::generate().unwrap());
+
+    let ep_a = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_a.clone()).unwrap();
+    let ep_b = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_b.clone()).unwrap();
+    let addr_a = ep_a.local_addr().unwrap();
+
+    // Case 1: default-deny policy rejects incoming clipboard over QUIC.
+    let deny_srv = tokio::spawn({
+        let ep = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_a.clone()).unwrap();
+        let deny_addr = ep.local_addr().unwrap();
+        let ep_client =
+            TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_b.clone()).unwrap();
+        let id_a_fp = id_a.fingerprint.clone();
+        let id_b_dev = id_b.device_id.clone();
+        async move {
+            let s = tokio::spawn(async move {
+                let (conn, _) = ep.accept().await.unwrap().unwrap();
+                let res = clipboard_wire::receive_clipboard(
+                    &conn,
+                    &PermissionPolicy::minimal_after_pairing(),
+                )
+                .await;
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+                ep.close();
+                res
+            });
+            let (conn, _) = ep_client.connect(deny_addr, Some(&id_a_fp)).await.unwrap();
+            let (offer, data) = build_text_event(id_b_dev, "secret text", 60, false).unwrap();
+            let send_err = clipboard_wire::send_clipboard(&conn, &offer, &data)
+                .await
+                .unwrap_err();
+            assert!(matches!(send_err, ConnectError::PermissionDenied(_)));
+            conn.close(0u32.into(), b"done");
+            ep_client.wait_idle().await;
+            let recv_err = s.await.unwrap().unwrap_err();
+            assert!(matches!(recv_err, ConnectError::PermissionDenied(_)));
+        }
+    });
+    deny_srv.await.unwrap();
+
+    // Case 2: explicitly granted policy receives verified text and deduplicates replays.
+    let allow_task = tokio::spawn(async move {
+        let mut policy = PermissionPolicy::minimal_after_pairing();
+        policy.set(Capability::ClipboardReceive, PermissionDecision::Allow);
+        let (conn, _) = ep_a.accept().await.unwrap().unwrap();
+        let item = clipboard_wire::receive_clipboard(&conn, &policy)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        ep_a.close();
+        item
+    });
+
+    let (conn_b, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    let (offer, data) =
+        build_text_event(id_b.device_id.clone(), "shared snippet", 60, false).unwrap();
+    clipboard_wire::send_clipboard(&conn_b, &offer, &data)
+        .await
+        .unwrap();
+    conn_b.close(0u32.into(), b"done");
+    ep_b.wait_idle().await;
+
+    let item = allow_task.await.unwrap();
+    assert_eq!(item.text, "shared snippet");
+    let mut queue = PendingClipboardQueue::new(16);
+    let now = connect_clipboard::now_unix();
+    assert!(queue.push(item.clone(), now));
+    assert!(!queue.push(item, now));
 }
 
 fn now_unix() -> i64 {
