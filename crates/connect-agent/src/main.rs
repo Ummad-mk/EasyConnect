@@ -6,17 +6,23 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use connect_clipboard::{DEFAULT_CLIPBOARD_TTL_SECS, PendingClipboardQueue, build_text_event};
 use connect_core::{
     Capability, DeviceId, DeviceOs, PeerSummary, PermissionDecision, Visibility,
     normalize_device_name,
 };
 use connect_identity::{Identity, InviteRegistry, PairingInvite, default_keystore};
-use connect_ipc::{IPC_VERSION, IpcRequest, IpcResponse, PermissionEntry, TransferHistoryItem};
+use connect_ipc::{
+    ClipboardItemDto, IPC_VERSION, IpcRequest, IpcResponse, PermissionEntry, TransferHistoryItem,
+};
 use connect_storage::{Store, TransferHistoryRecord};
 use connect_theme::{Palette, ThemePref};
 use connect_transfer::collect_sources;
 use connect_transport::discovery::DiscoveryService;
-use connect_transport::{SessionCoordinator, TransportEndpoint, pairing, transfer_wire};
+use connect_transport::{
+    IncomingPayload, SessionCoordinator, TransportEndpoint, clipboard_wire, pairing,
+    receive_incoming, transfer_wire,
+};
 
 fn default_state_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -327,6 +333,33 @@ async fn main() -> Result<()> {
             result?;
             println!("Transfer {tx_id} completed and verified.");
         }
+        "clipboard-send" => {
+            let target_addr: SocketAddr = arg_value(&args, "--to")
+                .context("missing --to <ip:port>")?
+                .parse()?;
+            let expected_id = arg_value(&args, "--peer").context("missing --peer <device-id>")?;
+            let text = arg_value(&args, "--text").context("missing --text <content>")?;
+            let sensitive = args.iter().any(|a| a == "--sensitive");
+            let dev_id = DeviceId::parse(&expected_id)?;
+            let (identity, store, _name) = load_state(&state_dir)?;
+            let peer = store
+                .get_peer(&dev_id)?
+                .filter(|p| !p.revoked)
+                .context("peer not trusted or revoked")?;
+            let (offer, data) = build_text_event(
+                identity.device_id.clone(),
+                &text,
+                DEFAULT_CLIPBOARD_TTL_SECS,
+                sensitive,
+            )?;
+            let ep = TransportEndpoint::bind("0.0.0.0:0".parse()?, Arc::new(identity))?;
+            let (conn, _) = ep.connect(target_addr, Some(&peer.fingerprint)).await?;
+            let res = clipboard_wire::send_clipboard(&conn, &offer, &data).await;
+            conn.close(0u32.into(), b"done");
+            ep.wait_idle().await;
+            res?;
+            println!("Clipboard event {} sent to {}.", offer.event_id, dev_id);
+        }
         "listen" => {
             let bind_addr: SocketAddr = arg_value(&args, "--bind")
                 .unwrap_or_else(|| "0.0.0.0:0".into())
@@ -342,13 +375,15 @@ async fn main() -> Result<()> {
             let no_mdns = args.iter().any(|a| a == "--no-mdns");
 
             let (identity, store, name) = load_state(&state_dir)?;
+            let identity = Arc::new(identity);
             let dev_id = identity.device_id.to_string();
             let store = Arc::new(Mutex::new(store));
             let sessions = Arc::new(SessionCoordinator::new());
+            let clipboard_queue = Arc::new(Mutex::new(PendingClipboardQueue::new(32)));
             let visibility = Arc::new(Mutex::new(initial_vis));
             let shutdown = Arc::new(tokio::sync::Notify::new());
 
-            let ep = TransportEndpoint::bind(bind_addr, Arc::new(identity))?;
+            let ep = TransportEndpoint::bind(bind_addr, identity.clone())?;
             let local_addr = ep.local_addr()?;
             let port = local_addr.port();
 
@@ -388,6 +423,9 @@ async fn main() -> Result<()> {
                 let dev_id_c = dev_id.clone();
                 let store_c = store.clone();
                 let sessions_c = sessions.clone();
+                let clip_c = clipboard_queue.clone();
+                let id_c = identity.clone();
+                let rt_handle = tokio::runtime::Handle::current();
                 let vis_c = visibility.clone();
                 let disc_c = discovery.clone();
                 let shutdown_c = shutdown.clone();
@@ -402,8 +440,11 @@ async fn main() -> Result<()> {
                                 &dev_id_c,
                                 &name_c,
                                 port,
+                                &id_c,
                                 &store_c,
                                 &sessions_c,
+                                &clip_c,
+                                &rt_handle,
                                 &vis_c,
                                 &disc_c,
                                 &hint_c,
@@ -431,22 +472,22 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         let peer_id = peer_fp.device_id();
-                        let trusted = store
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_trusted_fingerprint(&peer_fp)
-                            .unwrap_or(false);
-                        if !trusted {
-                            conn.close(2u32.into(), b"untrusted peer");
-                            continue;
-                        }
+                        let policy = {
+                            let Ok(db) = store.lock() else { continue };
+                            if !db.is_trusted_fingerprint(&peer_fp).unwrap_or(false) {
+                                conn.close(2u32.into(), b"untrusted peer");
+                                continue;
+                            }
+                            db.get_policy(&peer_id).unwrap_or_default()
+                        };
 
                         sessions.register(peer_id.clone(), conn.clone());
                         let inbox_c = inbox.clone();
                         let store_c = store.clone();
                         let sessions_c = sessions.clone();
+                        let clip_c = clipboard_queue.clone();
                         tokio::spawn(async move {
-                            let res = transfer_wire::receive_transfer(&conn, &peer_fp, &inbox_c, |offer| {
+                            let res = receive_incoming(&conn, &inbox_c, &policy, |offer| {
                                 println!(
                                     "Accepted transfer {} ({} bytes, {} items) from {peer_id}",
                                     offer.transfer_id,
@@ -457,7 +498,11 @@ async fn main() -> Result<()> {
                             })
                             .await;
                             match &res {
-                                Ok((tx, bytes, count)) => {
+                                Ok(IncomingPayload::Transfer {
+                                    transfer_id: tx,
+                                    total_bytes: bytes,
+                                    item_count: count,
+                                }) => {
                                     println!("Received {tx}: {bytes} bytes in {count} item(s)");
                                     if let Ok(db) = store_c.lock() {
                                         let _ = db.clear_journal(tx);
@@ -473,9 +518,23 @@ async fn main() -> Result<()> {
                                         });
                                     }
                                 }
+                                Ok(IncomingPayload::Clipboard(item)) => {
+                                    if let Ok(mut q) = clip_c.lock()
+                                        && q.push(item.clone(), now_unix())
+                                    {
+                                        println!(
+                                            "Queued remote clipboard event {} from {peer_id} ({} bytes)",
+                                            item.event_id,
+                                            item.text.len()
+                                        );
+                                    }
+                                }
                                 Err(e) => {
-                                    tracing::warn!("transfer failed: {e}");
-                                    if let Ok(db) = store_c.lock() {
+                                    tracing::warn!("incoming session failed: {e}");
+                                    // Do not record rejected clipboard events in file transfer history.
+                                    if !e.to_string().contains("clipboard")
+                                        && let Ok(db) = store_c.lock()
+                                    {
                                         let _ = db.record_transfer(&TransferHistoryRecord {
                                             transfer_id: format!("rx-err-{}", now_unix()),
                                             peer_id: peer_id.to_string(),
@@ -520,6 +579,8 @@ async fn main() -> Result<()> {
                 device_id: id.clone(),
             })?;
         }
+        "ipc-clipboard" => send_and_print_ipc(IpcRequest::ListIncomingClipboard)?,
+        "ipc-clipboard-clear" => send_and_print_ipc(IpcRequest::ClearIncomingClipboard)?,
         "stop" => send_and_print_ipc(IpcRequest::Stop)?,
         _ => {
             println!("EasyConnect agent (easyconnect/1)");
@@ -538,7 +599,12 @@ async fn main() -> Result<()> {
                 "  listen [--bind ip:port] [--inbox dir] [--visibility off|trusted|pairing] [--no-mdns]"
             );
             println!("  send --to ip:port --peer id --file path  Send verified file/folder");
-            println!("  ipc-ping | ipc-peers | ipc-history | ipc-revoke <id> | stop");
+            println!(
+                "  clipboard-send --to ip:port --peer id --text txt  Send EasyClip text event"
+            );
+            println!(
+                "  ipc-ping | ipc-peers | ipc-history | ipc-clipboard | ipc-clipboard-clear | ipc-revoke <id> | stop"
+            );
             println!("Global flags:");
             println!("  --state-dir <path>               Override default state directory");
         }
@@ -554,8 +620,11 @@ fn handle_ipc(
     dev_id: &str,
     dev_name: &str,
     port: u16,
+    identity: &Arc<Identity>,
     store: &Arc<Mutex<Store>>,
     sessions: &Arc<SessionCoordinator>,
+    clipboard_queue: &Arc<Mutex<PendingClipboardQueue>>,
+    rt_handle: &tokio::runtime::Handle,
     visibility: &Arc<Mutex<Visibility>>,
     discovery: &Option<Arc<Mutex<DiscoveryService>>>,
     mdns_hint: &str,
@@ -572,6 +641,10 @@ fn handle_ipc(
                 .and_then(|db| db.list_trusted_peers().ok())
                 .map(|p| p.into_iter().filter(|r| !r.revoked).count())
                 .unwrap_or(0);
+            let pending_clipboard = clipboard_queue
+                .lock()
+                .map(|mut q| q.list(now_unix()).len())
+                .unwrap_or(0);
             let vis = *visibility.lock().unwrap_or_else(|e| e.into_inner());
             IpcResponse::Status {
                 version: IPC_VERSION,
@@ -580,6 +653,7 @@ fn handle_ipc(
                 visibility: vis,
                 trusted_count,
                 active_sessions: sessions.active_peer_count(),
+                pending_clipboard,
                 listening_port: Some(port),
             }
         }
@@ -691,6 +765,97 @@ fn handle_ipc(
             }
             IpcResponse::Ok {
                 message: format!("visibility={next:?}"),
+            }
+        }
+        IpcRequest::SendClipboard {
+            peer_id,
+            addr,
+            text,
+            sensitive_hint,
+        } => {
+            let Ok(target_id) = DeviceId::parse(&peer_id) else {
+                return IpcResponse::Error {
+                    message: "invalid peer_id".into(),
+                };
+            };
+            let Ok(target_addr) = addr.parse::<SocketAddr>() else {
+                return IpcResponse::Error {
+                    message: "invalid target address".into(),
+                };
+            };
+            let peer = store
+                .lock()
+                .ok()
+                .and_then(|db| db.get_peer(&target_id).ok().flatten())
+                .filter(|p| !p.revoked);
+            let Some(peer) = peer else {
+                return IpcResponse::Error {
+                    message: "peer not trusted or revoked".into(),
+                };
+            };
+            let (offer, data) = match build_text_event(
+                identity.device_id.clone(),
+                &text,
+                DEFAULT_CLIPBOARD_TTL_SECS,
+                sensitive_hint,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return IpcResponse::Error {
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let id_c = identity.clone();
+            let send_res = rt_handle.block_on(async move {
+                let ep = TransportEndpoint::bind("0.0.0.0:0".parse().unwrap(), id_c)?;
+                let (conn, _) = ep.connect(target_addr, Some(&peer.fingerprint)).await?;
+                let res = clipboard_wire::send_clipboard(&conn, &offer, &data).await;
+                conn.close(0u32.into(), b"done");
+                ep.wait_idle().await;
+                res.map(|()| offer.event_id)
+            });
+            match send_res {
+                Ok(event_id) => IpcResponse::Ok {
+                    message: format!("clipboard_sent={event_id}"),
+                },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::ListIncomingClipboard => {
+            let now = now_unix();
+            let items = clipboard_queue
+                .lock()
+                .map(|mut q| q.list(now))
+                .unwrap_or_default()
+                .into_iter()
+                .map(|item| {
+                    let origin_name = store
+                        .lock()
+                        .ok()
+                        .and_then(|db| db.get_peer(&item.origin_device).ok().flatten())
+                        .map(|p| p.name);
+                    ClipboardItemDto {
+                        event_id: item.event_id,
+                        origin_device: item.origin_device.to_string(),
+                        origin_name,
+                        mime_type: item.mime_type,
+                        text: item.text,
+                        received_at_unix: item.received_at_unix,
+                        expires_at_unix: item.expires_at_unix,
+                    }
+                })
+                .collect();
+            IpcResponse::IncomingClipboard { items }
+        }
+        IpcRequest::ClearIncomingClipboard => {
+            if let Ok(mut q) = clipboard_queue.lock() {
+                q.clear();
+            }
+            IpcResponse::Ok {
+                message: "clipboard queue cleared".into(),
             }
         }
         IpcRequest::Stop => {
