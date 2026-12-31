@@ -30,6 +30,18 @@ pub struct PermissionEntry {
     pub decision: PermissionDecision,
 }
 
+/// Incoming remote clipboard entry exposed to EasyShell's `EasyClip` over local IPC.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardItemDto {
+    pub event_id: String,
+    pub origin_device: String,
+    pub origin_name: Option<String>,
+    pub mime_type: String,
+    pub text: String,
+    pub received_at_unix: i64,
+    pub expires_at_unix: i64,
+}
+
 /// Requests sent by local EasySystem clients to `connect-agent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -54,6 +66,15 @@ pub enum IpcRequest {
     SetVisibility {
         visibility: Visibility,
     },
+    SendClipboard {
+        peer_id: String,
+        addr: String,
+        text: String,
+        #[serde(default)]
+        sensitive_hint: bool,
+    },
+    ListIncomingClipboard,
+    ClearIncomingClipboard,
     Stop,
 }
 
@@ -71,6 +92,7 @@ pub enum IpcResponse {
         visibility: Visibility,
         trusted_count: usize,
         active_sessions: usize,
+        pending_clipboard: usize,
         listening_port: Option<u16>,
     },
     Peers {
@@ -82,6 +104,9 @@ pub enum IpcResponse {
     Permissions {
         device_id: String,
         entries: Vec<PermissionEntry>,
+    },
+    IncomingClipboard {
+        items: Vec<ClipboardItemDto>,
     },
     Ok {
         message: String,
@@ -413,6 +438,31 @@ mod tests {
         let parsed_vis: IpcRequest =
             serde_json::from_str(&serde_json::to_string(&vis).unwrap()).unwrap();
         assert_eq!(parsed_vis, vis);
+
+        let send_clip = IpcRequest::SendClipboard {
+            peer_id: "0123456789abcdef0123".into(),
+            addr: "192.168.1.25:44551".into(),
+            text: "hello EasyClip".into(),
+            sensitive_hint: false,
+        };
+        let parsed_clip: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&send_clip).unwrap()).unwrap();
+        assert_eq!(parsed_clip, send_clip);
+
+        let clip_resp = IpcResponse::IncomingClipboard {
+            items: vec![ClipboardItemDto {
+                event_id: "abc".into(),
+                origin_device: "0123456789abcdef0123".into(),
+                origin_name: Some("Phone".into()),
+                mime_type: "text/plain;charset=utf-8".into(),
+                text: "copied on phone".into(),
+                received_at_unix: 100,
+                expires_at_unix: 400,
+            }],
+        };
+        let parsed_resp: IpcResponse =
+            serde_json::from_str(&serde_json::to_string(&clip_resp).unwrap()).unwrap();
+        assert_eq!(parsed_resp, clip_resp);
     }
 
     #[cfg(target_os = "windows")]
