@@ -50,6 +50,7 @@ cargo run -p connect-agent -- themes
 
 - [Architecture](docs/architecture.md)
 - [Protocol (`easyconnect/1`)](docs/protocol.md)
+- [EasyClip Integration Contract](docs/easyclip-integration.md)
 - [Threat Model](docs/threat-model.md)
 - [Permissions](docs/permissions.md)
 - [Compatibility](docs/compatibility.md)
