@@ -13,7 +13,8 @@ use connect_protocol::{
 use connect_storage::Store;
 use connect_transfer::{blake3_file, collect_sources, staging_path_for};
 use connect_transport::{
-    SessionCoordinator, TransportEndpoint, clipboard_wire, pairing, transfer_wire,
+    IncomingPayload, SessionCoordinator, TransportEndpoint, clipboard_wire, pairing,
+    receive_incoming, transfer_wire,
 };
 
 #[tokio::test]
@@ -411,6 +412,70 @@ async fn clipboard_denied_by_default_and_allowed_when_granted() {
     let now = connect_clipboard::now_unix();
     assert!(queue.push(item.clone(), now));
     assert!(!queue.push(item, now));
+}
+
+#[tokio::test]
+async fn unified_dispatcher_handles_both_transfer_and_clipboard() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let sample = src_dir.path().join("note.txt");
+    std::fs::write(&sample, b"from dispatcher").unwrap();
+    let (items, sources) = collect_sources(&[sample]).unwrap();
+
+    let id_a = Arc::new(Identity::generate().unwrap());
+    let id_b = Arc::new(Identity::generate().unwrap());
+    let ep_a = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_a.clone()).unwrap();
+    let ep_b = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_b.clone()).unwrap();
+    let addr_a = ep_a.local_addr().unwrap();
+
+    let mut policy = PermissionPolicy::minimal_after_pairing();
+    policy.set(Capability::ClipboardReceive, PermissionDecision::Allow);
+    let dst = dst_dir.path().to_path_buf();
+
+    let server = tokio::spawn(async move {
+        // First connection: ClipboardOffer
+        let (c1, _) = ep_a.accept().await.unwrap().unwrap();
+        let p1 = receive_incoming(&c1, &dst, &policy, |_| true)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c1.closed()).await;
+
+        // Second connection: TransferOffer
+        let (c2, _) = ep_a.accept().await.unwrap().unwrap();
+        let p2 = receive_incoming(&c2, &dst, &policy, |_| true)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), c2.closed()).await;
+
+        ep_a.close();
+        (p1, p2)
+    });
+
+    let (cb_conn, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    let (offer, data) =
+        build_text_event(id_b.device_id.clone(), "clip-via-dispatch", 60, false).unwrap();
+    clipboard_wire::send_clipboard(&cb_conn, &offer, &data)
+        .await
+        .unwrap();
+    cb_conn.close(0u32.into(), b"done");
+
+    let (tx_conn, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    transfer_wire::send_transfer(&tx_conn, "tx-dispatch-1", &items, &sources)
+        .await
+        .unwrap();
+    tx_conn.close(0u32.into(), b"done");
+    ep_b.wait_idle().await;
+
+    let (p1, p2) = server.await.unwrap();
+    assert!(matches!(p1, IncomingPayload::Clipboard(item) if item.text == "clip-via-dispatch"));
+    assert!(matches!(
+        p2,
+        IncomingPayload::Transfer { item_count: 1, .. }
+    ));
+    assert_eq!(
+        std::fs::read(dst_dir.path().join("note.txt")).unwrap(),
+        b"from dispatcher"
+    );
 }
 
 fn now_unix() -> i64 {
