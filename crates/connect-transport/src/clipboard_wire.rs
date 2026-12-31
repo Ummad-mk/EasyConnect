@@ -45,7 +45,7 @@ pub async fn receive_clipboard(
     conn: &quinn::Connection,
     policy: &PermissionPolicy,
 ) -> Result<PendingClipboardItem> {
-    let (mut send, mut recv) = conn
+    let (send, mut recv) = conn
         .accept_bi()
         .await
         .map_err(|e| ConnectError::Transport(format!("accept clipboard stream: {e}")))?;
@@ -59,6 +59,16 @@ pub async fn receive_clipboard(
         }
     };
 
+    receive_clipboard_offer(send, recv, offer, policy).await
+}
+
+/// Process an already-read [`ClipboardOffer`] on an accepted bidirectional stream.
+pub async fn receive_clipboard_offer(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    offer: ClipboardOffer,
+    policy: &PermissionPolicy,
+) -> Result<PendingClipboardItem> {
     let now = now_unix();
     if let Err(e) = validate_incoming_offer(&offer, policy, now) {
         let _ = write_frame(

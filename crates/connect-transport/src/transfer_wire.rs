@@ -126,7 +126,7 @@ pub async fn receive_transfer<F>(
 where
     F: FnOnce(&TransferOffer) -> bool,
 {
-    let (mut ctrl_send, mut ctrl_recv) = conn
+    let (ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
         .await
         .map_err(|e| ConnectError::Transport(format!("accept transfer control: {e}")))?;
@@ -140,6 +140,21 @@ where
         }
     };
 
+    receive_transfer_offer(conn, ctrl_send, ctrl_recv, offer, dest_root, approve).await
+}
+
+/// Process an already-read [`TransferOffer`] on an accepted bidirectional control stream.
+pub async fn receive_transfer_offer<F>(
+    conn: &quinn::Connection,
+    mut ctrl_send: quinn::SendStream,
+    mut ctrl_recv: quinn::RecvStream,
+    offer: TransferOffer,
+    dest_root: &Path,
+    approve: F,
+) -> Result<(String, u64, usize)>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
     let total_bytes = match validate_manifest(&offer.items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)
     {
         Ok(b) => b,

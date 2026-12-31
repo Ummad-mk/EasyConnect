@@ -2,11 +2,13 @@
 
 pub mod clipboard_wire;
 pub mod discovery;
+pub mod dispatch;
 pub mod pairing;
 pub mod session;
 pub mod tls;
 pub mod transfer_wire;
 
+pub use dispatch::{IncomingPayload, receive_incoming};
 pub use session::SessionCoordinator;
 
 use std::net::SocketAddr;
