@@ -1,7 +1,10 @@
-//! Converts `connect-theme` tokens into GPUI colors & window backdrop materials.
+//! Exact 2-theme palette matching the approved EasyConnect Light & Dark designs.
+//! Light matches the airy ice-aqua desktop & mobile mockups; Dark matches the deep ocean mobile mockup.
 
-use connect_theme::{BackdropPref, Color, Palette};
-use gpui_kit::{Hsla, WindowBackgroundAppearance, rgb};
+use connect_theme::{Color, Palette};
+use gpui_kit::{Hsla, rgb};
+
+use crate::settings::AppTheme;
 
 pub fn to_hsla(c: Color) -> Hsla {
     let mut h: Hsla = rgb(c.rgb).into();
@@ -9,21 +12,64 @@ pub fn to_hsla(c: Color) -> Hsla {
     h
 }
 
-/// Map all 6 `BackdropPref` variants onto GPUI's native Windows backdrop materials.
-pub fn window_background(backdrop: BackdropPref, reduced_transparency: bool, p: Palette) -> WindowBackgroundAppearance {
-    if reduced_transparency || backdrop == BackdropPref::Solid {
-        return WindowBackgroundAppearance::Opaque;
-    }
-    match backdrop {
-        BackdropPref::Mica => WindowBackgroundAppearance::MicaBackdrop,
-        BackdropPref::MicaAlt => WindowBackgroundAppearance::MicaAltBackdrop,
-        BackdropPref::Acrylic | BackdropPref::Glass | BackdropPref::LiquidGlass => {
-            if p.window_bg.alpha >= 0.99 {
-                WindowBackgroundAppearance::Opaque
-            } else {
-                WindowBackgroundAppearance::Blurred
-            }
-        }
-        BackdropPref::Solid => WindowBackgroundAppearance::Opaque,
+pub fn resolve_palette(theme: AppTheme) -> Palette {
+    match theme {
+        AppTheme::Light => Palette {
+            dark: false,
+            liquid: false,
+            window_bg: Color::solid(0xEEF6F6),
+            titlebar_bg: Color::solid(0xF3F9F9),
+            sidebar_bg: Color::solid(0xF4FAFA),
+            content_bg: Color::solid(0xEEF6F6),
+            card_bg: Color::solid(0xFFFFFF),
+            bar_bg: Color::solid(0xF4FAFA),
+            tile_bg: Color::solid(0xF2F8F8),
+            tile_hover: Color::solid(0xE6F2F2),
+            border: Color::rgba(0x004B50, 0.10),
+            divider: Color::rgba(0x004B50, 0.09),
+            text: Color::solid(0x1A2B2F),
+            text_secondary: Color::solid(0x5B7176),
+            text_tertiary: Color::solid(0x889DA2),
+            disabled: Color::rgba(0x1A2B2F, 0.32),
+            accent: Color::solid(0x008B8D),
+            accent_text: Color::solid(0xFFFFFF),
+            focus_ring: Color::solid(0x008B8D),
+            hover: Color::rgba(0x008B8D, 0.07),
+            pressed: Color::rgba(0x008B8D, 0.12),
+            selection: Color::solid(0xE2F4F2),
+            selection_border: Color::rgba(0x008B8D, 0.45),
+            success: Color::solid(0x009B8A),
+            warning: Color::solid(0xA66B00),
+            danger: Color::solid(0xC42B1C),
+        },
+        // Deep ocean teal dark mode matching the approved Desktop Dark & Mobile Dark mockups.
+        AppTheme::Dark => Palette {
+            dark: true,
+            liquid: true,
+            window_bg: Color::solid(0x061317),
+            titlebar_bg: Color::solid(0x07151A),
+            sidebar_bg: Color::solid(0x081418),
+            content_bg: Color::solid(0x08161B),
+            card_bg: Color::solid(0x0F2127),
+            bar_bg: Color::solid(0x0C1C22),
+            tile_bg: Color::solid(0x142A30),
+            tile_hover: Color::solid(0x1B3840),
+            border: Color::rgba(0x7CEEE0, 0.22),
+            divider: Color::rgba(0xE6F0F2, 0.08),
+            text: Color::solid(0xEDF5F6),
+            text_secondary: Color::solid(0x9BB6BC),
+            text_tertiary: Color::solid(0x6C8990),
+            disabled: Color::rgba(0xEDF5F6, 0.30),
+            accent: Color::solid(0x008F95),
+            accent_text: Color::solid(0xFFFFFF),
+            focus_ring: Color::solid(0x5AE0CD),
+            hover: Color::rgba(0x5AE0CD, 0.09),
+            pressed: Color::rgba(0x5AE0CD, 0.15),
+            selection: Color::solid(0x0E373D),
+            selection_border: Color::rgba(0x5AE0CD, 0.58),
+            success: Color::solid(0x1ED0BD),
+            warning: Color::solid(0xF2C94C),
+            danger: Color::solid(0xFF7B89),
+        },
     }
 }

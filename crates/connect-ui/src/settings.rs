@@ -1,12 +1,31 @@
 //! Persistent versioned UI settings (`%LOCALAPPDATA%\EasyConnect\ui-settings.json`).
-//! Atomic temp-file write + rename; unknown future keys never crash loading.
+//! Strictly 2 themes (`Light` and `Dark`) matching the approved mobile & desktop design.
 
 use std::path::PathBuf;
 
-use connect_theme::ThemeContract;
 use serde::{Deserialize, Serialize};
 
-pub const UI_SETTINGS_VERSION: u32 = 1;
+pub const UI_SETTINGS_VERSION: u32 = 2;
+
+/// Exact 2-theme selector matching both desktop and Android apps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppTheme {
+    Light,
+    #[default]
+    Dark,
+}
+
+impl AppTheme {
+    pub const ALL: &'static [AppTheme] = &[AppTheme::Light, AppTheme::Dark];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            AppTheme::Light => "Light",
+            AppTheme::Dark => "Dark",
+        }
+    }
+}
 
 /// Q01: First-run startup preference.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,21 +116,19 @@ pub struct UiSettings {
     #[serde(default = "default_version")]
     pub version: u32,
     #[serde(default)]
+    pub app_theme: AppTheme,
+    #[serde(default)]
     pub startup_mode: StartupMode,
     #[serde(default)]
     pub performance_profile: PerformanceProfile,
     #[serde(default)]
     pub visibility_mode: VisibilityMode,
-    /// Q14: Single persistent receive folder (no per-transfer destination prompt).
     #[serde(default = "default_receive_dir")]
     pub receive_dir: String,
     #[serde(default = "default_true")]
     pub completion_sound: bool,
-    /// Q18: Pinned/favorite device IDs sorted to the front of Send and Devices views.
     #[serde(default)]
     pub favorite_peers: Vec<String>,
-    #[serde(default)]
-    pub theme: ThemeContract,
 }
 
 fn default_version() -> u32 {
@@ -145,13 +162,13 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             version: UI_SETTINGS_VERSION,
+            app_theme: AppTheme::Dark,
             startup_mode: StartupMode::default(),
             performance_profile: PerformanceProfile::HighPerformance,
             visibility_mode: VisibilityMode::default(),
             receive_dir: default_receive_dir(),
             completion_sound: true,
             favorite_peers: Vec::new(),
-            theme: ThemeContract::default(),
         }
     }
 }
