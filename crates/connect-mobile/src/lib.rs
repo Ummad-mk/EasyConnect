@@ -61,7 +61,9 @@ struct ResultDto {
     code: Option<String>,
     total_ms: Option<u128>,
     first_byte_ms: Option<u128>,
+    last_byte_ms: Option<u128>,
     bytes_sent: Option<u64>,
+    mb_per_sec: Option<f64>,
 }
 
 fn ok_result(message: impl Into<String>) -> ResultDto {
@@ -71,7 +73,9 @@ fn ok_result(message: impl Into<String>) -> ResultDto {
         code: None,
         total_ms: None,
         first_byte_ms: None,
+        last_byte_ms: None,
         bytes_sent: None,
+        mb_per_sec: None,
     }
 }
 
@@ -82,7 +86,9 @@ fn err_result(err: impl std::fmt::Display) -> ResultDto {
         code: None,
         total_ms: None,
         first_byte_ms: None,
+        last_byte_ms: None,
         bytes_sent: None,
+        mb_per_sec: None,
     }
 }
 
@@ -242,7 +248,9 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativePairJo
             code: Some(peer.verification_code),
             total_ms: None,
             first_byte_ms: None,
+            last_byte_ms: None,
             bytes_sent: None,
+            mb_per_sec: None,
         })
     })();
     let dto = res.unwrap_or_else(err_result);
@@ -298,13 +306,25 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSendFi
             error: None,
             completed_at_unix: now_unix(),
         });
+        let mb_per_sec = if t.total_ms > 0 {
+            Some((t.bytes_sent as f64 / 1_000_000.0) / (t.total_ms as f64 / 1000.0))
+        } else {
+            None
+        };
         Ok(ResultDto {
             ok: true,
-            message: format!("Sent {} bytes ({} ms)", t.bytes_sent, t.total_ms),
+            message: format!(
+                "{:.2} MB in {} ms ({:.1} MB/s)",
+                t.bytes_sent as f64 / 1_000_000.0,
+                t.total_ms,
+                mb_per_sec.unwrap_or(0.0)
+            ),
             code: None,
             total_ms: Some(t.total_ms),
             first_byte_ms: t.first_byte_ms,
+            last_byte_ms: Some(t.last_byte_ms),
             bytes_sent: Some(t.bytes_sent),
+            mb_per_sec,
         })
     })();
     let dto = res.unwrap_or_else(err_result);
