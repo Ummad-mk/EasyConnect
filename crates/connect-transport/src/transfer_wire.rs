@@ -5,7 +5,9 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use connect_core::{ConnectError, Fingerprint, Result};
 use connect_protocol::{
@@ -74,6 +76,9 @@ pub struct TransferTimings {
     pub offer_ms: u128,
     pub first_byte_ms: Option<u128>,
     pub last_byte_ms: u128,
+    pub read_ms: u64,
+    pub net_wait_ms: u64,
+    pub per_sec_mbps: Vec<u32>,
     pub total_ms: u128,
     pub quic: QuicStatsSnapshot,
 }
@@ -85,10 +90,82 @@ pub struct ReceiveTimings {
     pub item_count: usize,
     pub first_read_ms: Option<u128>,
     pub last_write_ms: u128,
+    pub recv_wait_ms: u64,
+    pub disk_ms: u64,
     pub verify_ms: u128,
     pub publish_ms: u128,
+    pub per_sec_mbps: Vec<u32>,
     pub total_ms: u128,
     pub quic: QuicStatsSnapshot,
+}
+
+/// Format per-second MB/s buckets compactly for logs and CSV (e.g. `62;48;59`).
+pub fn format_per_sec(buckets: &[u32], sep: &str) -> String {
+    buckets
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(sep)
+}
+
+/// Lightweight lock-free sampler that records aggregate MB/s every 1 second.
+struct ThroughputSampler {
+    progress: Arc<AtomicU64>,
+    stop: Arc<tokio::sync::Notify>,
+    handle: tokio::task::JoinHandle<Vec<u32>>,
+}
+
+impl ThroughputSampler {
+    fn start() -> Self {
+        let progress = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(tokio::sync::Notify::new());
+        let p = progress.clone();
+        let s = stop.clone();
+        let handle = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let mut prev = 0u64;
+            let mut tick_start = Instant::now();
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        let cur = p.load(Ordering::Relaxed);
+                        let delta = cur.saturating_sub(prev);
+                        let secs = tick_start.elapsed().as_secs_f64().max(0.001);
+                        if cur > 0 {
+                            out.push(((delta as f64 / 1_000_000.0) / secs).round() as u32);
+                        }
+                        prev = cur;
+                        tick_start = Instant::now();
+                    }
+                    _ = s.notified() => {
+                        let elapsed = tick_start.elapsed();
+                        let cur = p.load(Ordering::Relaxed);
+                        let delta = cur.saturating_sub(prev);
+                        if delta > 0 && (out.is_empty() || elapsed >= Duration::from_millis(200)) {
+                            let secs = elapsed.as_secs_f64().max(0.001);
+                            out.push(((delta as f64 / 1_000_000.0) / secs).round() as u32);
+                        }
+                        break;
+                    }
+                }
+            }
+            out
+        });
+        Self {
+            progress,
+            stop,
+            handle,
+        }
+    }
+
+    fn counter(&self) -> Arc<AtomicU64> {
+        self.progress.clone()
+    }
+
+    async fn finish(self) -> Vec<u32> {
+        self.stop.notify_one();
+        self.handle.await.unwrap_or_default()
+    }
 }
 
 /// Source handle for a regular file: either a local filesystem path or an already-open `File`
@@ -195,6 +272,9 @@ pub async fn send_sources_tuned(
     let mut bytes_sent = 0u64;
     let mut resumed_bytes = 0u64;
     let mut first_byte_ms: Option<u128> = None;
+    let mut read_ms = 0u64;
+    let mut net_wait_ms = 0u64;
+    let sampler = ThroughputSampler::start();
 
     let mut join_set = tokio::task::JoinSet::new();
 
@@ -219,9 +299,11 @@ pub async fn send_sources_tuned(
             };
             let (done_idx, res) =
                 joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
-            let (hash, sent, item_first_ms) = res?;
+            let (hash, sent, item_first_ms, item_read_ms, item_net_ms) = res?;
             hashes[done_idx] = hash;
             bytes_sent = bytes_sent.saturating_add(sent);
+            read_ms = read_ms.max(item_read_ms);
+            net_wait_ms = net_wait_ms.max(item_net_ms);
             if let Some(ms) = item_first_ms {
                 first_byte_ms = Some(first_byte_ms.map_or(ms, |prev| prev.min(ms)));
             }
@@ -230,6 +312,7 @@ pub async fn send_sources_tuned(
         let conn_c = conn.clone();
         let tx_id = transfer_id.to_string();
         let size = item.size;
+        let progress = sampler.counter();
         join_set.spawn(async move {
             let res = stream_one_file(
                 &conn_c,
@@ -240,6 +323,7 @@ pub async fn send_sources_tuned(
                 src,
                 chunk_size,
                 pipe_depth,
+                progress,
                 start,
             )
             .await;
@@ -250,14 +334,17 @@ pub async fn send_sources_tuned(
     while let Some(joined) = join_set.join_next().await {
         let (done_idx, res) =
             joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
-        let (hash, sent, item_first_ms) = res?;
+        let (hash, sent, item_first_ms, item_read_ms, item_net_ms) = res?;
         hashes[done_idx] = hash;
         bytes_sent = bytes_sent.saturating_add(sent);
+        read_ms = read_ms.max(item_read_ms);
+        net_wait_ms = net_wait_ms.max(item_net_ms);
         if let Some(ms) = item_first_ms {
             first_byte_ms = Some(first_byte_ms.map_or(ms, |prev| prev.min(ms)));
         }
     }
     let last_byte_ms = start.elapsed().as_millis();
+    let per_sec_mbps = sampler.finish().await;
 
     let done = Message::TransferDone(TransferDone {
         transfer_id: transfer_id.to_string(),
@@ -274,6 +361,9 @@ pub async fn send_sources_tuned(
                 offer_ms,
                 first_byte_ms,
                 last_byte_ms,
+                read_ms,
+                net_wait_ms,
+                per_sec_mbps,
                 total_ms: start.elapsed().as_millis(),
                 quic: QuicStatsSnapshot::from_conn(conn),
             };
@@ -314,8 +404,9 @@ async fn stream_one_file(
     src: TransferSource,
     target_chunk_size: usize,
     target_pipe_depth: usize,
+    progress: Arc<AtomicU64>,
     start: Instant,
-) -> Result<(String, u64, Option<u128>)> {
+) -> Result<(String, u64, Option<u128>, u64, u64)> {
     let mut stream = conn
         .open_uni()
         .await
@@ -339,7 +430,7 @@ async fn stream_one_file(
         let _ = free_tx.try_send(vec![0u8; chunk_cap]);
     }
 
-    let reader_handle = tokio::task::spawn_blocking(move || -> Result<String> {
+    let reader_handle = tokio::task::spawn_blocking(move || -> Result<(String, u64)> {
         let mut file = match src {
             TransferSource::Path(p) => File::open(p)?,
             TransferSource::OpenFile(mut f) => {
@@ -348,13 +439,16 @@ async fn stream_one_file(
             }
         };
         let mut hasher = blake3::Hasher::new();
+        let mut read_ns = 0u128;
 
         if offset > 0 {
             let mut prefix_buf = vec![0u8; chunk_cap];
             let mut remaining = offset;
             while remaining > 0 {
                 let to_read = (remaining as usize).min(prefix_buf.len());
+                let t0 = Instant::now();
                 let n = file.read(&mut prefix_buf[..to_read])?;
+                read_ns += t0.elapsed().as_nanos();
                 if n == 0 {
                     return Err(ConnectError::Protocol(
                         "source file truncated during resume".into(),
@@ -367,7 +461,9 @@ async fn stream_one_file(
 
         while let Some(mut chunk) = free_rx.blocking_recv() {
             chunk.resize(chunk_cap, 0);
+            let t0 = Instant::now();
             let n = file.read(&mut chunk)?;
+            read_ns += t0.elapsed().as_nanos();
             if n == 0 {
                 break;
             }
@@ -377,20 +473,25 @@ async fn stream_one_file(
                 break;
             }
         }
-        Ok(hasher.finalize().to_hex().to_string())
+        Ok((hasher.finalize().to_hex().to_string(), (read_ns / 1_000_000) as u64))
     });
 
     let mut sent = 0u64;
     let mut first_byte_ms: Option<u128> = None;
+    let mut net_ns = 0u128;
     while let Some(chunk) = data_rx.recv().await {
+        let t0 = Instant::now();
         stream
             .write_all(&chunk)
             .await
             .map_err(|e| ConnectError::Transport(format!("stream write: {e}")))?;
+        net_ns += t0.elapsed().as_nanos();
         if first_byte_ms.is_none() {
             first_byte_ms = Some(start.elapsed().as_millis());
         }
-        sent = sent.saturating_add(chunk.len() as u64);
+        let n = chunk.len() as u64;
+        sent = sent.saturating_add(n);
+        progress.fetch_add(n, Ordering::Relaxed);
         let _ = free_tx.try_send(chunk);
     }
     drop(free_tx);
@@ -398,10 +499,10 @@ async fn stream_one_file(
         .finish()
         .map_err(|e| ConnectError::Transport(format!("stream finish: {e}")))?;
 
-    let hash = reader_handle
+    let (hash, read_ms) = reader_handle
         .await
         .map_err(|e| ConnectError::Transport(format!("reader task join: {e}")))??;
-    Ok((hash, sent, first_byte_ms))
+    Ok((hash, sent, first_byte_ms, read_ms, (net_ns / 1_000_000) as u64))
 }
 
 /// Receive a transfer offer, validate paths & quota, support `.ecpart` resume, verify BLAKE3, and finalize.
@@ -464,6 +565,31 @@ where
         approve,
         tuning,
         start,
+    )
+    .await
+}
+
+/// Process an already-read [`TransferOffer`] and return stage timings for telemetry/CSV logging.
+pub async fn receive_transfer_offer_with_timings<F>(
+    conn: &quinn::Connection,
+    ctrl_send: quinn::SendStream,
+    ctrl_recv: quinn::RecvStream,
+    offer: TransferOffer,
+    dest_root: &Path,
+    approve: F,
+) -> Result<(String, u64, usize, ReceiveTimings)>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
+    receive_transfer_offer_timed(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        offer,
+        dest_root,
+        approve,
+        PipelineTuning::default(),
+        Instant::now(),
     )
     .await
 }
@@ -604,6 +730,9 @@ where
     let mut seen_indices = HashSet::with_capacity(expected_files);
     let mut computed_hashes: Vec<Option<String>> = vec![None; offer.items.len()];
     let mut first_read_ms: Option<u128> = None;
+    let mut recv_wait_ms = 0u64;
+    let mut disk_ms = 0u64;
+    let sampler = ThroughputSampler::start();
     let mut join_set = tokio::task::JoinSet::new();
 
     for _ in 0..expected_files {
@@ -614,8 +743,10 @@ where
             };
             let (done_idx, res) = joined
                 .map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))?;
-            let (hash, item_first_ms) = res?;
+            let (hash, item_first_ms, item_recv_ms, item_disk_ms) = res?;
             computed_hashes[done_idx] = Some(hash);
+            recv_wait_ms = recv_wait_ms.max(item_recv_ms);
+            disk_ms = disk_ms.max(item_disk_ms);
             if let Some(ms) = item_first_ms {
                 first_read_ms = Some(first_read_ms.map_or(ms, |prev| prev.min(ms)));
             }
@@ -654,6 +785,7 @@ where
         let stage = staging_paths[idx].clone();
         let expected_size = item.size;
         let offset = hdr.offset;
+        let progress = sampler.counter();
         join_set.spawn(async move {
             let res = receive_one_file(
                 recv,
@@ -662,6 +794,7 @@ where
                 expected_size,
                 chunk_size,
                 pipe_depth,
+                progress,
                 start,
             )
             .await;
@@ -672,13 +805,16 @@ where
     while let Some(joined) = join_set.join_next().await {
         let (done_idx, res) =
             joined.map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))?;
-        let (hash, item_first_ms) = res?;
+        let (hash, item_first_ms, item_recv_ms, item_disk_ms) = res?;
         computed_hashes[done_idx] = Some(hash);
+        recv_wait_ms = recv_wait_ms.max(item_recv_ms);
+        disk_ms = disk_ms.max(item_disk_ms);
         if let Some(ms) = item_first_ms {
             first_read_ms = Some(first_read_ms.map_or(ms, |prev| prev.min(ms)));
         }
     }
     let last_write_ms = start.elapsed().as_millis();
+    let per_sec_mbps = sampler.finish().await;
 
     let done = match read_frame::<_, Message>(&mut ctrl_recv, MAX_FRAME).await? {
         Message::TransferDone(d) => d,
@@ -776,8 +912,11 @@ where
         item_count: offer.items.len(),
         first_read_ms,
         last_write_ms,
+        recv_wait_ms,
+        disk_ms,
         verify_ms,
         publish_ms,
+        per_sec_mbps,
         total_ms: start.elapsed().as_millis(),
         quic: QuicStatsSnapshot::from_conn(conn),
     };
@@ -809,8 +948,9 @@ async fn receive_one_file(
     expected_size: u64,
     target_chunk_size: usize,
     target_pipe_depth: usize,
+    progress: Arc<AtomicU64>,
     start: Instant,
-) -> Result<(String, Option<u128>)> {
+) -> Result<(String, Option<u128>, u64, u64)> {
     let chunk_cap = expected_size.max(1).min(target_chunk_size as u64) as usize;
     let pool_slots = if expected_size <= target_chunk_size as u64 {
         1
@@ -824,7 +964,7 @@ async fn receive_one_file(
     }
 
     let stage_c = stage.clone();
-    let writer_handle = tokio::task::spawn_blocking(move || -> Result<String> {
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<(String, u64)> {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -836,39 +976,49 @@ async fn receive_one_file(
             file.set_len(0)?;
         }
         let mut hasher = (offset == 0).then(blake3::Hasher::new);
+        let mut disk_ns = 0u128;
         while let Some(chunk) = data_rx.blocking_recv() {
             if let Some(h) = hasher.as_mut() {
                 h.update(&chunk);
             }
+            let t0 = Instant::now();
             file.write_all(&chunk)?;
+            disk_ns += t0.elapsed().as_nanos();
             let _ = free_tx.try_send(chunk);
         }
+        let t0 = Instant::now();
         file.flush()?;
+        disk_ns += t0.elapsed().as_nanos();
         drop(file);
 
-        match hasher {
-            Some(h) => Ok(h.finalize().to_hex().to_string()),
-            None => blake3_file(&stage_c),
-        }
+        let hash = match hasher {
+            Some(h) => h.finalize().to_hex().to_string(),
+            None => blake3_file(&stage_c)?,
+        };
+        Ok((hash, (disk_ns / 1_000_000) as u64))
     });
 
     let mut received = offset;
     let mut first_read_ms: Option<u128> = None;
+    let mut recv_ns = 0u128;
     while let Some(mut buf) = free_rx.recv().await {
         buf.resize(chunk_cap, 0);
         let mut filled = 0usize;
         while filled < buf.len() {
-            match recv
+            let t0 = Instant::now();
+            let read_res = recv
                 .read(&mut buf[filled..])
                 .await
-                .map_err(|e| ConnectError::Transport(format!("stream read: {e}")))?
-            {
+                .map_err(|e| ConnectError::Transport(format!("stream read: {e}")))?;
+            recv_ns += t0.elapsed().as_nanos();
+            match read_res {
                 Some(0) | None => break,
                 Some(n) => {
                     if first_read_ms.is_none() {
                         first_read_ms = Some(start.elapsed().as_millis());
                     }
                     filled += n;
+                    progress.fetch_add(n as u64, Ordering::Relaxed);
                 }
             }
         }
@@ -891,7 +1041,7 @@ async fn receive_one_file(
     }
     drop(data_tx);
 
-    let hash = writer_handle
+    let (hash, disk_ms) = writer_handle
         .await
         .map_err(|e| ConnectError::Transport(format!("writer task join: {e}")))??;
 
@@ -901,7 +1051,7 @@ async fn receive_one_file(
             "short file transfer: received {received} bytes, expected {expected_size}"
         )));
     }
-    Ok((hash, first_read_ms))
+    Ok((hash, first_read_ms, (recv_ns / 1_000_000) as u64, disk_ms))
 }
 
 fn now_unix() -> i64 {

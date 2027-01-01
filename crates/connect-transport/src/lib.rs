@@ -8,7 +8,7 @@ pub mod session;
 pub mod tls;
 pub mod transfer_wire;
 
-pub use dispatch::{IncomingPayload, receive_incoming};
+pub use dispatch::{IncomingPayload, receive_incoming, receive_incoming_timed};
 pub use quinn::Connection;
 pub use session::SessionCoordinator;
 pub use tls::CongestionProfile;

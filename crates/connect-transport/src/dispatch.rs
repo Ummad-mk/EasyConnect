@@ -9,6 +9,7 @@ use connect_protocol::{
     write_frame,
 };
 
+use crate::transfer_wire::ReceiveTimings;
 use crate::{clipboard_wire, transfer_wire};
 
 /// Outcome of handling a single incoming bidirectional control stream from an authenticated peer.
@@ -30,6 +31,20 @@ pub async fn receive_incoming<F>(
     policy: &PermissionPolicy,
     approve_transfer: F,
 ) -> Result<IncomingPayload>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
+    let (payload, _timings) = receive_incoming_timed(conn, dest_root, policy, approve_transfer).await?;
+    Ok(payload)
+}
+
+/// Same as [`receive_incoming`], also returning [`ReceiveTimings`] for file transfers.
+pub async fn receive_incoming_timed<F>(
+    conn: &quinn::Connection,
+    dest_root: &Path,
+    policy: &PermissionPolicy,
+    approve_transfer: F,
+) -> Result<(IncomingPayload, Option<ReceiveTimings>)>
 where
     F: FnOnce(&TransferOffer) -> bool,
 {
@@ -56,24 +71,28 @@ where
                     Capability::TransferReceive.as_str().into(),
                 ));
             }
-            let (transfer_id, total_bytes, item_count) = transfer_wire::receive_transfer_offer(
-                conn,
-                send,
-                recv,
-                offer,
-                dest_root,
-                approve_transfer,
-            )
-            .await?;
-            Ok(IncomingPayload::Transfer {
-                transfer_id,
-                total_bytes,
-                item_count,
-            })
+            let (transfer_id, total_bytes, item_count, timings) =
+                transfer_wire::receive_transfer_offer_with_timings(
+                    conn,
+                    send,
+                    recv,
+                    offer,
+                    dest_root,
+                    approve_transfer,
+                )
+                .await?;
+            Ok((
+                IncomingPayload::Transfer {
+                    transfer_id,
+                    total_bytes,
+                    item_count,
+                },
+                Some(timings),
+            ))
         }
         Message::ClipboardOffer(offer) => {
             let item = clipboard_wire::receive_clipboard_offer(send, recv, offer, policy).await?;
-            Ok(IncomingPayload::Clipboard(item))
+            Ok((IncomingPayload::Clipboard(item), None))
         }
         other => {
             let _ = write_frame(
