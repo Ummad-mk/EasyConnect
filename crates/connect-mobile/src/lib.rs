@@ -346,10 +346,17 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSendFi
         Ok(ResultDto {
             ok: true,
             message: format!(
-                "{:.2} MB in {} ms ({:.1} MB/s)",
+                "{:.2} MB in {} ms ({:.1} MB/s) | conn={}ms off={}ms 1st={:?}ms rtt={}ms cwnd={}KB lost={} cong={}",
                 t.bytes_sent as f64 / 1_000_000.0,
                 total_ms,
-                mb_per_sec.unwrap_or(0.0)
+                mb_per_sec.unwrap_or(0.0),
+                connect_ms,
+                t.offer_ms,
+                t.first_byte_ms,
+                t.quic.rtt_ms,
+                t.quic.cwnd_kb,
+                t.quic.lost_packets,
+                t.quic.congestion_events
             ),
             code: None,
             item_count: Some(1),
@@ -535,11 +542,18 @@ fn send_fd_batch(
     Ok(ResultDto {
         ok: true,
         message: format!(
-            "{} file(s) · {:.2} MB in {} ms ({:.1} MB/s)",
+            "{} file(s) · {:.2} MB in {} ms ({:.1} MB/s) | conn={}ms off={}ms 1st={:?}ms rtt={}ms cwnd={}KB lost={} cong={}",
             item_count,
             t.bytes_sent as f64 / 1_000_000.0,
             total_ms,
-            mb_per_sec.unwrap_or(0.0)
+            mb_per_sec.unwrap_or(0.0),
+            connect_ms,
+            t.offer_ms,
+            t.first_byte_ms,
+            t.quic.rtt_ms,
+            t.quic.cwnd_kb,
+            t.quic.lost_packets,
+            t.quic.congestion_events
         ),
         code: None,
         item_count: Some(item_count),

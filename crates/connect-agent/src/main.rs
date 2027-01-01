@@ -597,7 +597,11 @@ async fn main() -> Result<()> {
                                     total_bytes: bytes,
                                     item_count: count,
                                 }) => {
-                                    println!("Received {tx}: {bytes} bytes in {count} item(s)");
+                                    let q = transfer_wire::QuicStatsSnapshot::from_conn(&conn);
+                                    println!(
+                                        "Received {tx}: {bytes} bytes in {count} item(s) [rtt={}ms cwnd={}KB lost={} cong={}]",
+                                        q.rtt_ms, q.cwnd_kb, q.lost_packets, q.congestion_events
+                                    );
                                     if let Ok(db) = store_c.lock() {
                                         let _ = db.clear_journal(tx);
                                         let _ = db.record_transfer(&TransferHistoryRecord {
