@@ -262,12 +262,12 @@ impl Default for ThemeContract {
     fn default() -> Self {
         Self {
             version: THEME_CONTRACT_VERSION,
-            // Default to EasyConnect's own teal/aqua glass brand; users can opt into EasySpace.
+            // Default to EasyConnect's own clean frosted glass (teal/aqua brand accent, no orange).
             follow_easyspace: false,
             pref: ThemePref::Dark,
             backdrop: BackdropPref::Glass,
             glass_mode: GlassMode::Frosted,
-            opacity: 0.82,
+            opacity: 0.54,
             blur_strength: default_blur(),
             reflection_strength: default_reflection(),
             accent_override: Some(BRAND_TEAL),
@@ -285,56 +285,62 @@ impl ThemeContract {
     /// reduced-transparency, opaque backdrop, glass mode, and accent overrides.
     pub fn resolve(&self, system_dark: bool, system_accent: Option<u32>) -> Palette {
         let mut p = Palette::resolve(self.pref, system_dark, self.opacity);
-        // Apply brand deep-ocean teal tint for default Dark/Translucent/Acrylic glass modes.
+        // Single-layer frosted glass over DWM blur (never double-stack opaque backgrounds).
         if p.dark && !matches!(self.pref, ThemePref::Black | ThemePref::EmperorDark) {
-            let alpha = self.opacity.clamp(0.45, 0.96);
+            let alpha = self.opacity.clamp(0.28, 0.92);
             match self.glass_mode {
                 GlassMode::Standard => {}
                 GlassMode::Frosted => {
-                    p.window_bg = Color::rgba(BRAND_OCEAN, alpha);
-                    p.sidebar_bg = Color::rgba(0x091318, (alpha + 0.04).clamp(0.55, 0.96));
-                    p.content_bg = Color::rgba(BRAND_OCEAN, (alpha - 0.08).clamp(0.40, 0.92));
-                    p.card_bg = Color::rgba(BRAND_GLASS_TEAL, 0.62);
-                    p.tile_bg = Color::rgba(BRAND_GLASS_TEAL, 0.42);
-                    p.tile_hover = Color::rgba(0x1C434D, 0.62);
-                    p.border = Color::rgba(BRAND_AQUA, 0.18);
-                    p.divider = Color::rgba(BRAND_SILVER, 0.10);
-                    p.text = Color::solid(BRAND_SILVER);
-                    p.text_secondary = Color::rgba(BRAND_SILVER, 0.72);
-                    p.text_tertiary = Color::rgba(BRAND_SILVER, 0.50);
+                    p.window_bg = Color::rgba(0x0E1418, alpha);
+                    p.titlebar_bg = Color::rgba(0x000000, 0.0);
+                    p.sidebar_bg = Color::rgba(0x000000, 0.14);
+                    p.content_bg = Color::rgba(0x000000, 0.0);
+                    p.card_bg = Color::rgba(0xFFFFFF, 0.055);
+                    p.tile_bg = Color::rgba(0xFFFFFF, 0.045);
+                    p.tile_hover = Color::rgba(0xFFFFFF, 0.09);
+                    p.border = Color::rgba(0xFFFFFF, 0.11);
+                    p.divider = Color::rgba(0xFFFFFF, 0.08);
+                    p.text = Color::solid(0xF0F4F5);
+                    p.text_secondary = Color::rgba(0xE6F0F2, 0.70);
+                    p.text_tertiary = Color::rgba(0xE6F0F2, 0.48);
+                    p.hover = Color::rgba(0xFFFFFF, 0.07);
                     p.selection = Color::rgba(BRAND_TEAL, 0.24);
-                    p.selection_border = Color::rgba(BRAND_AQUA, 0.55);
+                    p.selection_border = Color::rgba(BRAND_AQUA, 0.50);
                 }
                 GlassMode::Liquid => {
                     p.liquid = true;
-                    p.window_bg = Color::rgba(BRAND_OCEAN, (alpha - 0.14).clamp(0.38, 0.85));
-                    p.sidebar_bg = Color::rgba(0x081318, (alpha - 0.06).clamp(0.42, 0.88));
-                    p.content_bg = Color::rgba(0x0A181F, (alpha - 0.18).clamp(0.34, 0.82));
-                    p.card_bg = Color::rgba(BRAND_GLASS_TEAL, 0.52);
-                    p.tile_bg = Color::rgba(BRAND_AQUA, 0.06);
-                    p.tile_hover = Color::rgba(BRAND_AQUA, 0.12);
-                    p.border = Color::rgba(BRAND_AQUA, 0.28);
-                    p.divider = Color::rgba(BRAND_AQUA, 0.14);
-                    p.text = Color::solid(BRAND_SILVER);
-                    p.text_secondary = Color::rgba(BRAND_SILVER, 0.76);
-                    p.text_tertiary = Color::rgba(BRAND_SILVER, 0.54);
-                    p.selection = Color::rgba(BRAND_TEAL, 0.30);
-                    p.selection_border = Color::rgba(BRAND_AQUA, 0.70);
+                    p.window_bg = Color::rgba(0x0E1418, (alpha - 0.12).clamp(0.24, 0.72));
+                    p.titlebar_bg = Color::rgba(0x000000, 0.0);
+                    p.sidebar_bg = Color::rgba(0x000000, 0.10);
+                    p.content_bg = Color::rgba(0x000000, 0.0);
+                    p.card_bg = Color::rgba(0xFFFFFF, 0.05);
+                    p.tile_bg = Color::rgba(0xFFFFFF, 0.04);
+                    p.tile_hover = Color::rgba(0xFFFFFF, 0.10);
+                    p.border = Color::rgba(0xFFFFFF, 0.16);
+                    p.divider = Color::rgba(0xFFFFFF, 0.10);
+                    p.text = Color::solid(0xF2F7F8);
+                    p.text_secondary = Color::rgba(0xE6F0F2, 0.74);
+                    p.text_tertiary = Color::rgba(0xE6F0F2, 0.52);
+                    p.hover = Color::rgba(0xFFFFFF, 0.09);
+                    p.selection = Color::rgba(BRAND_TEAL, 0.28);
+                    p.selection_border = Color::rgba(BRAND_AQUA, 0.65);
                 }
                 GlassMode::Adaptive => {
-                    p.window_bg = Color::rgba(BRAND_OCEAN, (alpha + 0.04).clamp(0.55, 0.96));
-                    p.sidebar_bg = Color::rgba(0x0B151B, 0.88);
-                    p.content_bg = Color::rgba(0x0E1E26, 0.84);
-                    p.card_bg = Color::rgba(0x142E36, 0.74);
-                    p.tile_bg = Color::rgba(0x1A3842, 0.54);
-                    p.tile_hover = Color::rgba(0x214651, 0.70);
-                    p.border = Color::rgba(BRAND_AQUA, 0.20);
-                    p.divider = Color::rgba(BRAND_SILVER, 0.12);
-                    p.text = Color::solid(BRAND_SILVER);
-                    p.text_secondary = Color::rgba(BRAND_SILVER, 0.74);
-                    p.text_tertiary = Color::rgba(BRAND_SILVER, 0.52);
+                    p.window_bg = Color::rgba(0x11181C, (alpha + 0.06).clamp(0.40, 0.88));
+                    p.titlebar_bg = Color::rgba(0x000000, 0.0);
+                    p.sidebar_bg = Color::rgba(0x000000, 0.16);
+                    p.content_bg = Color::rgba(0x000000, 0.0);
+                    p.card_bg = Color::rgba(0xFFFFFF, 0.065);
+                    p.tile_bg = Color::rgba(0xFFFFFF, 0.05);
+                    p.tile_hover = Color::rgba(0xFFFFFF, 0.10);
+                    p.border = Color::rgba(0xFFFFFF, 0.12);
+                    p.divider = Color::rgba(0xFFFFFF, 0.09);
+                    p.text = Color::solid(0xF0F4F5);
+                    p.text_secondary = Color::rgba(0xE6F0F2, 0.72);
+                    p.text_tertiary = Color::rgba(0xE6F0F2, 0.50);
+                    p.hover = Color::rgba(0xFFFFFF, 0.075);
                     p.selection = Color::rgba(BRAND_TEAL, 0.26);
-                    p.selection_border = Color::rgba(BRAND_AQUA, 0.58);
+                    p.selection_border = Color::rgba(BRAND_AQUA, 0.55);
                 }
             }
         }

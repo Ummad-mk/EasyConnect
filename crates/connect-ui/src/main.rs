@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use connect_core::{DeviceOs, Visibility};
 use connect_theme::{BRAND_AQUA, BackdropPref, GlassMode, Palette, ThemePref};
 use gpui_kit::assets::IconName as L;
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -68,6 +68,7 @@ struct EasyConnectView {
     activity_time: ActivityTimeFilter,
     starting_agent: bool,
     explorer_enabled: bool,
+    show_more_themes: bool,
     busy: bool,
     share_mode: bool,
     status_note: Option<String>,
@@ -107,6 +108,7 @@ impl EasyConnectView {
             activity_time: ActivityTimeFilter::Last7Days,
             starting_agent: false,
             explorer_enabled: explorer::is_registered(),
+            show_more_themes: false,
             busy: false,
             share_mode,
             status_note: None,
@@ -374,34 +376,7 @@ impl EasyConnectView {
         let active_count = self.tracker.count();
         let aqua = connect_theme::Color::solid(BRAND_AQUA);
 
-        let logo_el: AnyElement = match app_logo_image() {
-            Some(im) => img(im).size(px(24.)).rounded(px(6.)).into_any_element(),
-            None => Icon::new(L::Send)
-                .size(px(18.))
-                .text_color(to_hsla(aqua))
-                .into_any_element(),
-        };
-
-        let mut nav = div()
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .px(px(8.))
-                    .pb(px(18.))
-                    .child(logo_el)
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_hsla(p.text))
-                            .child("EasyConnect"),
-                    ),
-            );
+        let mut nav = div().flex().flex_col().gap(px(4.));
 
         for &t in NavTab::ALL {
             let active = self.tab == t;
@@ -1634,21 +1609,102 @@ impl EasyConnectView {
         }
 
         let mut opacity_row = div().flex().flex_wrap().gap(px(6.));
-        for (idx, &(lbl, val)) in [("60%", 0.60f32), ("75%", 0.75), ("85%", 0.85), ("100%", 1.0)]
+        for (idx, &(lbl, val)) in [("Clear", 0.38f32), ("Balanced", 0.54f32), ("Solid", 1.0f32)]
             .iter()
             .enumerate()
         {
-            let active = (self.ui_settings.theme.opacity - val).abs() < 0.04;
+            let active = (self.ui_settings.theme.opacity - val).abs() < 0.08;
             opacity_row = opacity_row.child(self.chip_btn(
                 ("opacity", idx),
                 lbl,
                 active,
                 cx.listener(move |v, _, window, cx| {
                     v.ui_settings.theme.opacity = val;
+                    v.ui_settings.theme.backdrop = if val >= 0.98 {
+                        BackdropPref::Solid
+                    } else {
+                        BackdropPref::Glass
+                    };
                     v.apply_and_save_theme(window, cx);
                 }),
             ));
         }
+
+        let is_glass = self.ui_settings.theme.backdrop != BackdropPref::Solid
+            && self.ui_settings.theme.pref == ThemePref::Dark
+            && self.ui_settings.theme.glass_mode == GlassMode::Frosted;
+        let is_dark = self.ui_settings.theme.backdrop == BackdropPref::Solid
+            && self.ui_settings.theme.pref == ThemePref::Dark;
+        let is_light = self.ui_settings.theme.pref == ThemePref::Light;
+        let is_oled = self.ui_settings.theme.pref == ThemePref::Black;
+
+        let simple_row = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(self.chip_btn(
+                ("simple-glass", 0),
+                "Glass",
+                is_glass,
+                cx.listener(|v, _, window, cx| {
+                    v.ui_settings.theme.follow_easyspace = false;
+                    v.ui_settings.theme.pref = ThemePref::Dark;
+                    v.ui_settings.theme.backdrop = BackdropPref::Glass;
+                    v.ui_settings.theme.glass_mode = GlassMode::Frosted;
+                    v.ui_settings.theme.opacity = 0.54;
+                    v.ui_settings.theme.reduced_transparency = false;
+                    v.apply_and_save_theme(window, cx);
+                }),
+            ))
+            .child(self.chip_btn(
+                ("simple-dark", 0),
+                "Dark",
+                is_dark,
+                cx.listener(|v, _, window, cx| {
+                    v.ui_settings.theme.follow_easyspace = false;
+                    v.ui_settings.theme.pref = ThemePref::Dark;
+                    v.ui_settings.theme.backdrop = BackdropPref::Solid;
+                    v.ui_settings.theme.glass_mode = GlassMode::Standard;
+                    v.apply_and_save_theme(window, cx);
+                }),
+            ))
+            .child(self.chip_btn(
+                ("simple-light", 0),
+                "Light",
+                is_light,
+                cx.listener(|v, _, window, cx| {
+                    v.ui_settings.theme.follow_easyspace = false;
+                    v.ui_settings.theme.pref = ThemePref::Light;
+                    v.ui_settings.theme.backdrop = BackdropPref::Solid;
+                    v.ui_settings.theme.glass_mode = GlassMode::Standard;
+                    v.apply_and_save_theme(window, cx);
+                }),
+            ))
+            .child(self.chip_btn(
+                ("simple-oled", 0),
+                "OLED Black",
+                is_oled,
+                cx.listener(|v, _, window, cx| {
+                    v.ui_settings.theme.follow_easyspace = false;
+                    v.ui_settings.theme.pref = ThemePref::Black;
+                    v.ui_settings.theme.backdrop = BackdropPref::Solid;
+                    v.ui_settings.theme.glass_mode = GlassMode::Standard;
+                    v.apply_and_save_theme(window, cx);
+                }),
+            ))
+            .child(self.chip_btn(
+                ("more-themes", 0),
+                if self.show_more_themes {
+                    "Fewer options"
+                } else {
+                    "More…"
+                },
+                self.show_more_themes,
+                cx.listener(|v, _, _, cx| {
+                    v.show_more_themes = !v.show_more_themes;
+                    cx.notify();
+                }),
+            ));
 
         div()
             .flex()
@@ -1811,76 +1867,80 @@ impl EasyConnectView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_hsla(p.text))
-                                    .child("Appearance (8 EasySpace themes · 6 backdrops · Glass)"),
+                                    .child("Appearance"),
                             ),
                     )
-                    .child(theme_grid)
-                    .child(glass_row)
-                    .child(backdrop_grid)
+                    .child(simple_row)
                     .child(opacity_row)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .pt(px(4.))
-                            .child(self.chip_btn(
-                                ("t-follow", 0),
-                                "Follow EasySpace",
-                                self.ui_settings.theme.follow_easyspace,
-                                cx.listener(|v, _, window, cx| {
-                                    v.ui_settings.theme.follow_easyspace =
-                                        !v.ui_settings.theme.follow_easyspace;
-                                    if v.ui_settings.theme.follow_easyspace
-                                        && let Some(es) = connect_theme::read_easyspace_appearance()
-                                    {
-                                        if let Some(t) = es.theme {
-                                            v.ui_settings.theme.pref = t;
-                                        }
-                                        if let Some(b) = es.backdrop {
-                                            v.ui_settings.theme.backdrop = b;
-                                        }
-                                        v.easyspace_accent = es.accent_rgb;
-                                    } else {
-                                        v.easyspace_accent = None;
-                                        v.ui_settings.theme.accent_override =
-                                            Some(connect_theme::BRAND_TEAL);
-                                    }
-                                    v.apply_and_save_theme(window, cx);
-                                }),
-                            ))
-                            .child(self.chip_btn(
-                                ("t-rt", 0),
-                                "Reduced transparency",
-                                self.ui_settings.theme.reduced_transparency,
-                                cx.listener(|v, _, window, cx| {
-                                    v.ui_settings.theme.reduced_transparency =
-                                        !v.ui_settings.theme.reduced_transparency;
-                                    v.apply_and_save_theme(window, cx);
-                                }),
-                            ))
-                            .child(self.chip_btn(
-                                ("t-hc", 0),
-                                "High contrast",
-                                self.ui_settings.theme.high_contrast,
-                                cx.listener(|v, _, window, cx| {
-                                    v.ui_settings.theme.high_contrast =
-                                        !v.ui_settings.theme.high_contrast;
-                                    v.apply_and_save_theme(window, cx);
-                                }),
-                            ))
-                            .child(self.chip_btn(
-                                ("t-rm", 0),
-                                "Reduced motion",
-                                self.ui_settings.theme.reduced_motion,
-                                cx.listener(|v, _, _, cx| {
-                                    v.ui_settings.theme.reduced_motion =
-                                        !v.ui_settings.theme.reduced_motion;
-                                    v.save_settings();
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
+                    .when(self.show_more_themes, |d| {
+                        d.child(theme_grid)
+                            .child(glass_row)
+                            .child(backdrop_grid)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .pt(px(4.))
+                                    .child(self.chip_btn(
+                                        ("t-follow", 0),
+                                        "Follow EasySpace",
+                                        self.ui_settings.theme.follow_easyspace,
+                                        cx.listener(|v, _, window, cx| {
+                                            v.ui_settings.theme.follow_easyspace =
+                                                !v.ui_settings.theme.follow_easyspace;
+                                            if v.ui_settings.theme.follow_easyspace
+                                                && let Some(es) =
+                                                    connect_theme::read_easyspace_appearance()
+                                            {
+                                                if let Some(t) = es.theme {
+                                                    v.ui_settings.theme.pref = t;
+                                                }
+                                                if let Some(b) = es.backdrop {
+                                                    v.ui_settings.theme.backdrop = b;
+                                                }
+                                                v.easyspace_accent = es.accent_rgb;
+                                            } else {
+                                                v.easyspace_accent = None;
+                                                v.ui_settings.theme.accent_override =
+                                                    Some(connect_theme::BRAND_TEAL);
+                                            }
+                                            v.apply_and_save_theme(window, cx);
+                                        }),
+                                    ))
+                                    .child(self.chip_btn(
+                                        ("t-rt", 0),
+                                        "Reduced transparency",
+                                        self.ui_settings.theme.reduced_transparency,
+                                        cx.listener(|v, _, window, cx| {
+                                            v.ui_settings.theme.reduced_transparency =
+                                                !v.ui_settings.theme.reduced_transparency;
+                                            v.apply_and_save_theme(window, cx);
+                                        }),
+                                    ))
+                                    .child(self.chip_btn(
+                                        ("t-hc", 0),
+                                        "High contrast",
+                                        self.ui_settings.theme.high_contrast,
+                                        cx.listener(|v, _, window, cx| {
+                                            v.ui_settings.theme.high_contrast =
+                                                !v.ui_settings.theme.high_contrast;
+                                            v.apply_and_save_theme(window, cx);
+                                        }),
+                                    ))
+                                    .child(self.chip_btn(
+                                        ("t-rm", 0),
+                                        "Reduced motion",
+                                        self.ui_settings.theme.reduced_motion,
+                                        cx.listener(|v, _, _, cx| {
+                                            v.ui_settings.theme.reduced_motion =
+                                                !v.ui_settings.theme.reduced_motion;
+                                            v.save_settings();
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                    }),
             )
     }
 
@@ -1946,75 +2006,106 @@ impl Render for EasyConnectView {
             NavTab::Settings => self.render_settings(cx).into_any_element(),
         };
 
+        let logo_el: AnyElement = match app_logo_image() {
+            Some(im) => img(im).size(px(20.)).rounded(px(5.)).into_any_element(),
+            None => Icon::new(L::Send)
+                .size(px(15.))
+                .text_color(to_hsla(connect_theme::Color::solid(BRAND_AQUA)))
+                .into_any_element(),
+        };
+
         div()
             .size_full()
             .flex()
+            .flex_col()
             .bg(to_hsla(p.window_bg))
             .text_color(to_hsla(p.text))
-            .child(self.render_sidebar(cx))
+            .child(
+                TitleBar::new().child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(logo_el)
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_hsla(p.text))
+                                .child("EasyConnect"),
+                        ),
+                ),
+            )
             .child(
                 div()
                     .flex_1()
-                    .h_full()
+                    .w_full()
                     .flex()
-                    .flex_col()
-                    .px(px(24.))
-                    .pt(px(22.))
-                    .pb(px(14.))
-                    .bg(to_hsla(p.content_bg))
+                    .child(self.render_sidebar(cx))
                     .child(
                         div()
-                            .pb(px(16.))
+                            .flex_1()
+                            .h_full()
                             .flex()
                             .flex_col()
-                            .gap(px(3.))
+                            .px(px(24.))
+                            .pt(px(20.))
+                            .pb(px(14.))
+                            .bg(to_hsla(p.content_bg))
                             .child(
                                 div()
-                                    .text_size(px(22.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(p.text))
-                                    .child(title),
+                                    .pb(px(16.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(22.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_hsla(p.text))
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(to_hsla(p.text_secondary))
+                                            .child(subtitle),
+                                    ),
                             )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(to_hsla(p.text_secondary))
-                                    .child(subtitle),
-                            ),
-                    )
-                    .when_some(self.render_pending_offers(cx), |d, el| d.child(el))
-                    .child(div().flex_1().flex().flex_col().child(body))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .pt(px(10.))
+                            .when_some(self.render_pending_offers(cx), |d, el| d.child(el))
+                            .child(div().flex_1().flex().flex_col().child(body))
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        Icon::new(L::ShieldCheck)
-                                            .size(px(13.))
-                                            .text_color(to_hsla(p.text_tertiary)),
-                                    )
+                                    .justify_between()
+                                    .pt(px(10.))
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(to_hsla(p.text_tertiary))
-                                            .child("Local transfers · No account required"),
-                                    ),
-                            )
-                            .when_some(self.status_note.clone(), |d, note| {
-                                d.child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(to_hsla(p.text_secondary))
-                                        .child(note),
-                                )
-                            }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                Icon::new(L::ShieldCheck)
+                                                    .size(px(13.))
+                                                    .text_color(to_hsla(p.text_tertiary)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(to_hsla(p.text_tertiary))
+                                                    .child("Local transfers · No account required"),
+                                            ),
+                                    )
+                                    .when_some(self.status_note.clone(), |d, note| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(to_hsla(p.text_secondary))
+                                                .child(note),
+                                        )
+                                    }),
+                            ),
                     ),
             )
     }
