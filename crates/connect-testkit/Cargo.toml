@@ -1,6 +1,6 @@
 [package]
 name = "connect-testkit"
-description = "Loopback multi-peer integration and security tests for EasyConnect."
+description = "Loopback multi-peer integration, security tests, and release benchmarks for EasyConnect."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,14 +8,20 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-[dev-dependencies]
+[[bin]]
+name = "bench_easydrop"
+path = "src/bin/bench_easydrop.rs"
+
+[dependencies]
 blake3.workspace = true
-connect-clipboard.workspace = true
-connect-core.workspace = true
 connect-identity.workspace = true
-connect-protocol.workspace = true
-connect-storage.workspace = true
 connect-transfer.workspace = true
 connect-transport.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "fs"] }
+
+[dev-dependencies]
+connect-clipboard.workspace = true
+connect-core.workspace = true
+connect-protocol.workspace = true
+connect-storage.workspace = true

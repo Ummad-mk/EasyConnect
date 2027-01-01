@@ -283,6 +283,18 @@ async fn stream_one_file(
     Ok((hash, sent, first_byte_ms))
 }
 
+/// Privacy-safe stage timing metrics for an incoming EasyDrop transfer (no names or paths).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveTimings {
+    pub bytes_received: u64,
+    pub item_count: usize,
+    pub first_read_ms: Option<u128>,
+    pub last_write_ms: u128,
+    pub verify_ms: u128,
+    pub publish_ms: u128,
+    pub total_ms: u128,
+}
+
 /// Receive a transfer offer, validate paths & quota, support `.ecpart` resume, verify BLAKE3, and finalize.
 pub async fn receive_transfer<F>(
     conn: &quinn::Connection,
@@ -293,6 +305,20 @@ pub async fn receive_transfer<F>(
 where
     F: FnOnce(&TransferOffer) -> bool,
 {
+    let (id, bytes, count, _timings) = receive_transfer_timed(conn, dest_root, approve).await?;
+    Ok((id, bytes, count))
+}
+
+/// Same as [`receive_transfer`], additionally returning privacy-safe stage timings.
+pub async fn receive_transfer_timed<F>(
+    conn: &quinn::Connection,
+    dest_root: &Path,
+    approve: F,
+) -> Result<(String, u64, usize, ReceiveTimings)>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
+    let start = Instant::now();
     let (ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
         .await
@@ -307,18 +333,47 @@ where
         }
     };
 
-    receive_transfer_offer(conn, ctrl_send, ctrl_recv, offer, dest_root, approve).await
+    let (id, bytes, count, timings) =
+        receive_transfer_offer_timed(conn, ctrl_send, ctrl_recv, offer, dest_root, approve, start)
+            .await?;
+    Ok((id, bytes, count, timings))
 }
 
 /// Process an already-read [`TransferOffer`] on an accepted bidirectional control stream.
 pub async fn receive_transfer_offer<F>(
+    conn: &quinn::Connection,
+    ctrl_send: quinn::SendStream,
+    ctrl_recv: quinn::RecvStream,
+    offer: TransferOffer,
+    dest_root: &Path,
+    approve: F,
+) -> Result<(String, u64, usize)>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
+    let (id, bytes, count, _timings) = receive_transfer_offer_timed(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        offer,
+        dest_root,
+        approve,
+        Instant::now(),
+    )
+    .await?;
+    Ok((id, bytes, count))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn receive_transfer_offer_timed<F>(
     conn: &quinn::Connection,
     mut ctrl_send: quinn::SendStream,
     mut ctrl_recv: quinn::RecvStream,
     offer: TransferOffer,
     dest_root: &Path,
     approve: F,
-) -> Result<(String, u64, usize)>
+    start: Instant,
+) -> Result<(String, u64, usize, ReceiveTimings)>
 where
     F: FnOnce(&TransferOffer) -> bool,
 {
@@ -442,6 +497,7 @@ where
         joined.map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))??;
     }
 
+    let last_write_ms = start.elapsed().as_millis();
     let done = match read_frame::<_, Message>(&mut ctrl_recv, MAX_FRAME).await? {
         Message::TransferDone(d) => d,
         other => {
@@ -465,6 +521,7 @@ where
         return Err(ConnectError::Protocol("hash count mismatch".into()));
     }
 
+    let verify_start = Instant::now();
     for (idx, item) in offer.items.iter().enumerate() {
         let rel = validate_relative_path(&item.path)?;
         if item.dir {
@@ -488,8 +545,11 @@ where
             return Err(e);
         }
     }
+    let verify_ms = verify_start.elapsed().as_millis();
 
+    let publish_start = Instant::now();
     cleanup_staging_dir(dest_root, &offer.transfer_id);
+    let publish_ms = publish_start.elapsed().as_millis();
 
     write_frame(
         &mut ctrl_send,
@@ -503,7 +563,27 @@ where
     .await?;
     let _ = ctrl_send.finish();
 
-    Ok((offer.transfer_id, total_bytes, offer.items.len()))
+    let timings = ReceiveTimings {
+        bytes_received: total_bytes,
+        item_count: offer.items.len(),
+        first_read_ms: None,
+        last_write_ms,
+        verify_ms,
+        publish_ms,
+        total_ms: start.elapsed().as_millis(),
+    };
+    tracing::info!(
+        target: "easydrop_rx_perf",
+        bytes_received = timings.bytes_received,
+        item_count = timings.item_count,
+        last_write_ms = timings.last_write_ms,
+        verify_ms = timings.verify_ms,
+        publish_ms = timings.publish_ms,
+        total_ms = timings.total_ms,
+        "receive complete"
+    );
+
+    Ok((offer.transfer_id, total_bytes, offer.items.len(), timings))
 }
 
 /// Pipelined single-file receiver: drains `quinn::RecvStream` into a bounded channel while a
