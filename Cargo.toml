@@ -11,6 +11,7 @@ members = [
     "crates/connect-theme",
     "crates/connect-ipc",
     "crates/connect-agent",
+    "crates/connect-mobile",
     "crates/connect-testkit",
 ]
 
@@ -49,6 +50,7 @@ blake3 = "1"
 unicode-normalization = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 tempfile = "3"
+jni = "0.21"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
