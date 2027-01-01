@@ -286,10 +286,7 @@ async fn stream_one_file(
             }
         }
 
-        loop {
-            let Some(mut chunk) = free_rx.blocking_recv() else {
-                break;
-            };
+        while let Some(mut chunk) = free_rx.blocking_recv() {
             chunk.resize(chunk_cap, 0);
             let n = file.read(&mut chunk)?;
             if n == 0 {
@@ -733,10 +730,7 @@ async fn receive_one_file(
 
     let mut received = offset;
     let mut first_read_ms: Option<u128> = None;
-    loop {
-        let Some(mut buf) = free_rx.recv().await else {
-            break;
-        };
+    while let Some(mut buf) = free_rx.recv().await {
         buf.resize(chunk_cap, 0);
         let mut filled = 0usize;
         while filled < buf.len() {
