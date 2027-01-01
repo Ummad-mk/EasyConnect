@@ -546,6 +546,17 @@ async fn main() -> Result<()> {
                             .unwrap_or_else(|| peer_id.to_string());
                         tokio::spawn(async move {
                             let res = receive_incoming(&conn, &inbox_c, &policy, |offer| {
+                                if policy.decision(Capability::TransferReceive)
+                                    == PermissionDecision::Allow
+                                {
+                                    println!(
+                                        "Auto-accepted transfer {} ({} bytes, {} items) from {peer_id}",
+                                        offer.transfer_id,
+                                        offer.total_bytes,
+                                        offer.items.len(),
+                                    );
+                                    return true;
+                                }
                                 let rx = consent_c.register_incoming(
                                     offer.transfer_id.clone(),
                                     peer_id.to_string(),
