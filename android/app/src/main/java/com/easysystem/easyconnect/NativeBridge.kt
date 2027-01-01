@@ -14,6 +14,14 @@ object NativeBridge {
         peerId: String,
         filePath: String,
     ): String
+    external fun nativeSendFd(
+        stateDir: String,
+        targetAddr: String,
+        peerId: String,
+        fd: Int,
+        displayName: String,
+        fileSize: Long,
+    ): String
     external fun nativeSendClipboard(
         stateDir: String,
         targetAddr: String,

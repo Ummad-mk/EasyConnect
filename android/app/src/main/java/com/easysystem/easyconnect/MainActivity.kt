@@ -165,17 +165,33 @@ private fun EasyConnectScreen(
             statusText = "No cached address for ${peer.name}. Re-pair or start listener."
             return
         }
-        statusText = "Preparing file for ${peer.name}..."
+        statusText = "Streaming file to ${peer.name}..."
         worker.execute {
-            val copied = copyUriToCache(context, uri)
-            if (copied == null) {
-                context.mainExecutor.execute { statusText = "Could not read selected file." }
-                return@execute
+            val meta = queryUriMeta(context, uri)
+            val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+            val size = meta.second.takeIf { it >= 0L } ?: (pfd?.statSize ?: -1L)
+            val rawJson = if (pfd != null && size >= 0L) {
+                // Zero-copy: pass detached OS file descriptor straight to Rust pipelined QUIC sender.
+                NativeBridge.nativeSendFd(
+                    stateDir,
+                    addr,
+                    peer.deviceId,
+                    pfd.detachFd(),
+                    meta.first,
+                    size,
+                )
+            } else {
+                pfd?.close()
+                val copied = copyUriToCache(context, uri)
+                if (copied == null) {
+                    context.mainExecutor.execute { statusText = "Could not read selected file." }
+                    return@execute
+                }
+                val r = NativeBridge.nativeSendFile(stateDir, addr, peer.deviceId, copied.absolutePath)
+                copied.delete()
+                r
             }
-            val res = JSONObject(
-                NativeBridge.nativeSendFile(stateDir, addr, peer.deviceId, copied.absolutePath)
-            )
-            copied.delete()
+            val res = JSONObject(rawJson)
             val msg = res.optString("message", "Done")
             val firstMs = if (res.has("first_byte_ms") && !res.isNull("first_byte_ms")) {
                 " | first byte ${res.optLong("first_byte_ms")} ms"
@@ -435,6 +451,26 @@ private fun parsePeers(json: String): List<PeerItem> = runCatching {
         }
     }
 }.getOrDefault(emptyList())
+
+private fun queryUriMeta(context: Context, uri: Uri): Pair<String, Long> = runCatching {
+    context.contentResolver.query(
+        uri,
+        arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+        null,
+        null,
+        null,
+    )?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val name = cursor.getString(0)
+                ?.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                ?.ifBlank { null }
+                ?: "shared_file"
+            val size = if (cursor.isNull(1)) -1L else cursor.getLong(1)
+            return@use name to size
+        }
+        "shared_file" to -1L
+    } ?: ("shared_file" to -1L)
+}.getOrDefault("shared_file" to -1L)
 
 private fun copyUriToCache(context: Context, uri: Uri): File? = runCatching {
     val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)

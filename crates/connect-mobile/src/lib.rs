@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use connect_clipboard::{DEFAULT_CLIPBOARD_TTL_SECS, build_text_event};
 use connect_core::{DeviceId, Visibility, normalize_device_name};
 use connect_identity::{Identity, PairingInvite, default_keystore};
+#[cfg(unix)]
+use connect_protocol::TransferItem;
 use connect_storage::{Store, TransferHistoryRecord};
 use connect_transfer::collect_sources;
 use connect_transport::discovery::DiscoveryService;
@@ -327,6 +329,101 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSendFi
             mb_per_sec,
         })
     })();
+    let dto = res.unwrap_or_else(err_result);
+    return_json(&mut env, &dto)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSendFd(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    state_dir: JString<'_>,
+    target_addr: JString<'_>,
+    peer_id: JString<'_>,
+    fd: jint,
+    display_name: JString<'_>,
+    file_size: jni::sys::jlong,
+) -> jstring {
+    #[cfg(unix)]
+    let res = (|| -> Result<ResultDto, String> {
+        use std::os::unix::io::FromRawFd;
+
+        // SAFETY: Kotlin passes a detached `ParcelFileDescriptor.detachFd()` owned exclusively here.
+        let file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let dir = read_jstring(&mut env, state_dir)?;
+        let addr_s = read_jstring(&mut env, target_addr)?;
+        let peer_s = read_jstring(&mut env, peer_id)?;
+        let raw_name = read_jstring(&mut env, display_name)?;
+        let addr: SocketAddr = addr_s.parse().map_err(|e| format!("invalid addr: {e}"))?;
+        let dev_id = DeviceId::parse(&peer_s).map_err(|e| e.to_string())?;
+        let size = u64::try_from(file_size).map_err(|_| "negative file size".to_string())?;
+        let safe_name = connect_transfer::validate_relative_path(&raw_name)
+            .unwrap_or_else(|_| "shared_file".to_string());
+        let (identity, store, _) = load_state(&dir)?;
+        let peer = store
+            .get_peer(&dev_id)
+            .map_err(|e| e.to_string())?
+            .filter(|p| !p.revoked)
+            .ok_or_else(|| "peer not trusted or revoked".to_string())?;
+
+        let items = vec![TransferItem {
+            path: safe_name,
+            size,
+            dir: false,
+            mtime_ms: None,
+        }];
+        let sources = vec![Some(transfer_wire::TransferSource::OpenFile(file))];
+        let tx_id = format!("and-tx-{}", now_unix());
+        let rt = build_runtime()?;
+        let timings = rt
+            .block_on(async move {
+                let bind: SocketAddr = "0.0.0.0:0".parse().unwrap();
+                let ep = TransportEndpoint::bind(bind, Arc::new(identity))?;
+                let (conn, _) = ep.connect(addr, Some(&peer.fingerprint)).await?;
+                let t = transfer_wire::send_sources_timed(&conn, &tx_id, &items, sources).await?;
+                conn.close(0u32.into(), b"done");
+                ep.wait_idle().await;
+                Ok::<_, connect_core::ConnectError>((t, tx_id))
+            })
+            .map_err(|e| e.to_string())?;
+        let (t, id) = timings;
+        let _ = store.update_peer_endpoint(&dev_id, &addr.to_string());
+        let _ = store.record_transfer(&TransferHistoryRecord {
+            transfer_id: id,
+            peer_id: dev_id.to_string(),
+            direction: "send".into(),
+            total_bytes: t.bytes_sent,
+            item_count: 1,
+            status: "ok".into(),
+            error: None,
+            completed_at_unix: now_unix(),
+        });
+        let mb_per_sec = if t.total_ms > 0 {
+            Some((t.bytes_sent as f64 / 1_000_000.0) / (t.total_ms as f64 / 1000.0))
+        } else {
+            None
+        };
+        Ok(ResultDto {
+            ok: true,
+            message: format!(
+                "{:.2} MB in {} ms ({:.1} MB/s)",
+                t.bytes_sent as f64 / 1_000_000.0,
+                t.total_ms,
+                mb_per_sec.unwrap_or(0.0)
+            ),
+            code: None,
+            total_ms: Some(t.total_ms),
+            first_byte_ms: t.first_byte_ms,
+            last_byte_ms: Some(t.last_byte_ms),
+            bytes_sent: Some(t.bytes_sent),
+            mb_per_sec,
+        })
+    })();
+    #[cfg(not(unix))]
+    let res: Result<ResultDto, String> = {
+        let _ = (state_dir, target_addr, peer_id, fd, display_name, file_size);
+        Err("nativeSendFd is only supported on Android/Unix".into())
+    };
     let dto = res.unwrap_or_else(err_result);
     return_json(&mut env, &dto)
 }
