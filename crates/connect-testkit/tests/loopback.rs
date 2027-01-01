@@ -538,6 +538,51 @@ async fn consent_reject_writes_no_file_and_accept_verifies_bytes() {
     );
 }
 
+#[tokio::test]
+async fn streaming_single_pass_transfer_reports_stage_timings() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let file_path = src_dir.path().join("video_sample.bin");
+    let data: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 239) as u8).collect();
+    std::fs::write(&file_path, &data).unwrap();
+    let expected = blake3_file(&file_path).unwrap();
+    let (items, sources) = collect_sources(&[file_path]).unwrap();
+
+    let id_a = Arc::new(Identity::generate().unwrap());
+    let id_b = Arc::new(Identity::generate().unwrap());
+    let ep_a = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_a.clone()).unwrap();
+    let ep_b = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_b.clone()).unwrap();
+    let addr_a = ep_a.local_addr().unwrap();
+    let dst = dst_dir.path().to_path_buf();
+
+    let recv_task = tokio::spawn(async move {
+        let (conn, fp) = ep_a.accept().await.unwrap().unwrap();
+        let res = transfer_wire::receive_transfer(&conn, &fp, &dst, |_| true)
+            .await
+            .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        ep_a.close();
+        res
+    });
+
+    let (conn, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    let timings = transfer_wire::send_transfer_timed(&conn, "tx-timed-1", &items, &sources)
+        .await
+        .unwrap();
+    conn.close(0u32.into(), b"done");
+    ep_b.wait_idle().await;
+    let _ = recv_task.await.unwrap();
+
+    assert_eq!(timings.bytes_sent, data.len() as u64);
+    assert_eq!(timings.resumed_bytes, 0);
+    assert!(timings.first_byte_ms.is_some());
+    assert!(timings.total_ms >= timings.offer_ms);
+    assert_eq!(
+        blake3_file(&dst_dir.path().join("video_sample.bin")).unwrap(),
+        expected
+    );
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
