@@ -10,6 +10,42 @@ use serde::{Deserialize, Serialize};
 
 pub const THEME_CONTRACT_VERSION: u32 = 1;
 
+/// Original EasyConnect brand palette inspired by `assests/easyconnect.png` (teal/aqua, no orange).
+pub const BRAND_OCEAN: u32 = 0x0D1B22;
+pub const BRAND_GLASS_TEAL: u32 = 0x15343C;
+pub const BRAND_TEAL: u32 = 0x008F95;
+pub const BRAND_AQUA: u32 = 0x64E2CF;
+pub const BRAND_SILVER: u32 = 0xE6F0F2;
+
+/// Glass rendering mode requested by the user (Q07).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlassMode {
+    Standard,
+    #[default]
+    Frosted,
+    Liquid,
+    Adaptive,
+}
+
+impl GlassMode {
+    pub const ALL: &'static [GlassMode] = &[
+        GlassMode::Standard,
+        GlassMode::Frosted,
+        GlassMode::Liquid,
+        GlassMode::Adaptive,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            GlassMode::Standard => "Standard",
+            GlassMode::Frosted => "Frosted Glass",
+            GlassMode::Liquid => "Liquid Glass",
+            GlassMode::Adaptive => "Adaptive Glass",
+        }
+    }
+}
+
 /// RGBA color token (0xRRGGBB + alpha 0.0..=1.0).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Color {
@@ -199,7 +235,13 @@ pub struct ThemeContract {
     pub follow_easyspace: bool,
     pub pref: ThemePref,
     pub backdrop: BackdropPref,
+    #[serde(default)]
+    pub glass_mode: GlassMode,
     pub opacity: f32,
+    #[serde(default = "default_blur")]
+    pub blur_strength: f32,
+    #[serde(default = "default_reflection")]
+    pub reflection_strength: f32,
     pub accent_override: Option<u32>,
     pub reduced_motion: bool,
     pub reduced_transparency: bool,
@@ -208,37 +250,102 @@ pub struct ThemeContract {
     pub corner_radius: f32,
 }
 
+fn default_blur() -> f32 {
+    0.70
+}
+
+fn default_reflection() -> f32 {
+    0.35
+}
+
 impl Default for ThemeContract {
     fn default() -> Self {
         Self {
             version: THEME_CONTRACT_VERSION,
-            follow_easyspace: true,
-            pref: ThemePref::System,
-            backdrop: BackdropPref::Mica,
-            opacity: 0.72,
-            accent_override: None,
+            // Default to EasyConnect's own teal/aqua glass brand; users can opt into EasySpace.
+            follow_easyspace: false,
+            pref: ThemePref::Dark,
+            backdrop: BackdropPref::Glass,
+            glass_mode: GlassMode::Frosted,
+            opacity: 0.82,
+            blur_strength: default_blur(),
+            reflection_strength: default_reflection(),
+            accent_override: Some(BRAND_TEAL),
             reduced_motion: false,
             reduced_transparency: false,
             high_contrast: false,
             density: Density::Regular,
-            corner_radius: 12.0,
+            corner_radius: 14.0,
         }
     }
 }
 
 impl ThemeContract {
     /// Resolve this contract into a concrete [`Palette`], honoring high-contrast,
-    /// reduced-transparency, opaque backdrop, and accent overrides.
+    /// reduced-transparency, opaque backdrop, glass mode, and accent overrides.
     pub fn resolve(&self, system_dark: bool, system_accent: Option<u32>) -> Palette {
         let mut p = Palette::resolve(self.pref, system_dark, self.opacity);
+        // Apply brand deep-ocean teal tint for default Dark/Translucent/Acrylic glass modes.
+        if p.dark && !matches!(self.pref, ThemePref::Black | ThemePref::EmperorDark) {
+            let alpha = self.opacity.clamp(0.45, 0.96);
+            match self.glass_mode {
+                GlassMode::Standard => {}
+                GlassMode::Frosted => {
+                    p.window_bg = Color::rgba(BRAND_OCEAN, alpha);
+                    p.sidebar_bg = Color::rgba(0x091318, (alpha + 0.04).clamp(0.55, 0.96));
+                    p.content_bg = Color::rgba(BRAND_OCEAN, (alpha - 0.08).clamp(0.40, 0.92));
+                    p.card_bg = Color::rgba(BRAND_GLASS_TEAL, 0.62);
+                    p.tile_bg = Color::rgba(BRAND_GLASS_TEAL, 0.42);
+                    p.tile_hover = Color::rgba(0x1C434D, 0.62);
+                    p.border = Color::rgba(BRAND_AQUA, 0.18);
+                    p.divider = Color::rgba(BRAND_SILVER, 0.10);
+                    p.text = Color::solid(BRAND_SILVER);
+                    p.text_secondary = Color::rgba(BRAND_SILVER, 0.72);
+                    p.text_tertiary = Color::rgba(BRAND_SILVER, 0.50);
+                    p.selection = Color::rgba(BRAND_TEAL, 0.24);
+                    p.selection_border = Color::rgba(BRAND_AQUA, 0.55);
+                }
+                GlassMode::Liquid => {
+                    p.liquid = true;
+                    p.window_bg = Color::rgba(BRAND_OCEAN, (alpha - 0.14).clamp(0.38, 0.85));
+                    p.sidebar_bg = Color::rgba(0x081318, (alpha - 0.06).clamp(0.42, 0.88));
+                    p.content_bg = Color::rgba(0x0A181F, (alpha - 0.18).clamp(0.34, 0.82));
+                    p.card_bg = Color::rgba(BRAND_GLASS_TEAL, 0.52);
+                    p.tile_bg = Color::rgba(BRAND_AQUA, 0.06);
+                    p.tile_hover = Color::rgba(BRAND_AQUA, 0.12);
+                    p.border = Color::rgba(BRAND_AQUA, 0.28);
+                    p.divider = Color::rgba(BRAND_AQUA, 0.14);
+                    p.text = Color::solid(BRAND_SILVER);
+                    p.text_secondary = Color::rgba(BRAND_SILVER, 0.76);
+                    p.text_tertiary = Color::rgba(BRAND_SILVER, 0.54);
+                    p.selection = Color::rgba(BRAND_TEAL, 0.30);
+                    p.selection_border = Color::rgba(BRAND_AQUA, 0.70);
+                }
+                GlassMode::Adaptive => {
+                    p.window_bg = Color::rgba(BRAND_OCEAN, (alpha + 0.04).clamp(0.55, 0.96));
+                    p.sidebar_bg = Color::rgba(0x0B151B, 0.88);
+                    p.content_bg = Color::rgba(0x0E1E26, 0.84);
+                    p.card_bg = Color::rgba(0x142E36, 0.74);
+                    p.tile_bg = Color::rgba(0x1A3842, 0.54);
+                    p.tile_hover = Color::rgba(0x214651, 0.70);
+                    p.border = Color::rgba(BRAND_AQUA, 0.20);
+                    p.divider = Color::rgba(BRAND_SILVER, 0.12);
+                    p.text = Color::solid(BRAND_SILVER);
+                    p.text_secondary = Color::rgba(BRAND_SILVER, 0.74);
+                    p.text_tertiary = Color::rgba(BRAND_SILVER, 0.52);
+                    p.selection = Color::rgba(BRAND_TEAL, 0.26);
+                    p.selection_border = Color::rgba(BRAND_AQUA, 0.58);
+                }
+            }
+        }
         if let Some(accent) = self.accent_override.or(system_accent)
             && !matches!(self.pref, ThemePref::Emperor | ThemePref::EmperorDark)
         {
             p.accent = Color::solid(accent);
-            p.selection_border = Color::rgba(accent, 0.55);
+            p.selection_border = Color::rgba(accent, 0.65);
             p.focus_ring = Color::solid(accent);
             p.accent_text = if p.accent.relative_luminance() > 0.45 {
-                Color::solid(0x09090B)
+                Color::solid(0x091318)
             } else {
                 Color::solid(0xFFFFFF)
             };
