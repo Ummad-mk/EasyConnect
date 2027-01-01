@@ -107,9 +107,11 @@ impl ClientCertVerifier for PinnedFingerprintVerifier {
 
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
-    cfg.stream_receive_window(quinn::VarInt::from_u32(8 << 20));
-    cfg.receive_window(quinn::VarInt::from_u32(32 << 20));
-    cfg.send_window(32 << 20);
+    // Use BBR congestion control and generous LAN windows so high-rate Wi-Fi saturates quickly.
+    cfg.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+    cfg.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
+    cfg.receive_window(quinn::VarInt::from_u32(64 << 20));
+    cfg.send_window(64 << 20);
     cfg.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()));

@@ -9,7 +9,7 @@ use connect_protocol::{
     TransferOffer, TransferOutcome, TransferReject, read_frame, write_frame,
 };
 use connect_transfer::{
-    CHUNK_SIZE, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES, available_disk_bytes,
+    CHUNK_SIZE, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES, available_disk_bytes, cleanup_staging_dir,
     finalize_verified_file, staging_path_for, unique_destination_path, validate_manifest,
     validate_relative_path,
 };
@@ -413,6 +413,8 @@ where
             return Err(e);
         }
     }
+
+    cleanup_staging_dir(dest_root, &offer.transfer_id);
 
     write_frame(
         &mut ctrl_send,

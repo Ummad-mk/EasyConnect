@@ -581,6 +581,13 @@ async fn streaming_single_pass_transfer_reports_stage_timings() {
         blake3_file(&dst_dir.path().join("video_sample.bin")).unwrap(),
         expected
     );
+    assert!(
+        !dst_dir
+            .path()
+            .join(".easyconnect-staging-tx-timed-1")
+            .exists(),
+        "empty staging directory must be cleaned up after finalization"
+    );
 }
 
 fn now_unix() -> i64 {

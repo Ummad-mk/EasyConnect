@@ -6,22 +6,46 @@ use std::path::{Path, PathBuf};
 
 use connect_core::{ConnectError, Result};
 
-/// Streaming transfer chunk size (256 KiB).
-pub const CHUNK_SIZE: usize = 256 << 10;
+/// Streaming transfer chunk size (1 MiB) to minimize async fs scheduling overhead
+/// while staying well inside the bounded transfer memory budget.
+pub const CHUNK_SIZE: usize = 1 << 20;
 
 /// Suffix for partial staging files.
 pub const STAGING_SUFFIX: &str = ".ecpart";
 
-/// Compute the isolated staging path for an item within a transfer.
-pub fn staging_path_for(dest_root: &Path, transfer_id: &str, rel_path: &str) -> PathBuf {
+/// Compute the isolated staging directory root for a transfer.
+pub fn staging_dir_for(dest_root: &Path, transfer_id: &str) -> PathBuf {
     let safe_id: String = transfer_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .take(64)
         .collect();
-    dest_root
-        .join(format!(".easyconnect-staging-{safe_id}"))
-        .join(format!("{rel_path}{STAGING_SUFFIX}"))
+    dest_root.join(format!(".easyconnect-staging-{safe_id}"))
+}
+
+/// Remove an empty staging directory tree left behind after transfer finalization.
+pub fn cleanup_staging_dir(dest_root: &Path, transfer_id: &str) {
+    let dir = staging_dir_for(dest_root, transfer_id);
+    if dir.exists() {
+        let _ = remove_empty_dirs(&dir);
+    }
+}
+
+fn remove_empty_dirs(dir: &Path) -> std::io::Result<()> {
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = remove_empty_dirs(&path);
+            }
+        }
+    }
+    std::fs::remove_dir(dir)
+}
+
+/// Compute the isolated staging path for an item within a transfer.
+pub fn staging_path_for(dest_root: &Path, transfer_id: &str, rel_path: &str) -> PathBuf {
+    staging_dir_for(dest_root, transfer_id).join(format!("{rel_path}{STAGING_SUFFIX}"))
 }
 
 /// Compute lowercase BLAKE3 hex digest for an in-memory byte slice.
