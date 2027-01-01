@@ -1131,6 +1131,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "winreg",
 ]
 
 [[package]]

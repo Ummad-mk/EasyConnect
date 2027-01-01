@@ -3,6 +3,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod explorer;
 mod icons;
 mod ipc_client;
 mod model;
@@ -66,6 +67,7 @@ struct EasyConnectView {
     activity_dir: ActivityDirectionFilter,
     activity_time: ActivityTimeFilter,
     starting_agent: bool,
+    explorer_enabled: bool,
     busy: bool,
     share_mode: bool,
     status_note: Option<String>,
@@ -104,6 +106,7 @@ impl EasyConnectView {
             activity_dir: ActivityDirectionFilter::All,
             activity_time: ActivityTimeFilter::Last7Days,
             starting_agent: false,
+            explorer_enabled: explorer::is_registered(),
             busy: false,
             share_mode,
             status_note: None,
@@ -299,6 +302,70 @@ impl EasyConnectView {
                 self.status_note = Some(e);
             }
         }
+        cx.notify();
+    }
+
+    fn open_receive_folder(&mut self, cx: &mut Context<Self>) {
+        let dir = self.ui_settings.receive_dir.clone();
+        let _ = std::fs::create_dir_all(&dir);
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+        }
+        self.status_note = Some("Opened receive folder.".into());
+        cx.notify();
+    }
+
+    fn copy_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let diag = format!(
+            "EasyConnect UI v0.1.0\nAgent online: {}\nTrusted peers: {}\nActive transfers: {}\nProfile: {}\nStartup: {}\nVisibility: {}\nTheme: {} / {} / {}\nOpacity: {:.0}%\nExplorer verb: {}\n(Redacted: no paths, names, keys, or IDs)",
+            self.snapshot.online,
+            self.snapshot.trusted_count,
+            self.tracker.count(),
+            self.ui_settings.performance_profile.label(),
+            self.ui_settings.startup_mode.label(),
+            self.ui_settings.visibility_mode.label(),
+            self.ui_settings.theme.pref.label(),
+            self.ui_settings.theme.glass_mode.label(),
+            self.ui_settings.theme.backdrop.label(),
+            self.ui_settings.theme.opacity * 100.0,
+            if self.explorer_enabled { "on" } else { "off" },
+        );
+        cx.write_to_clipboard(ClipboardItem::new_string(diag));
+        self.status_note = Some("Redacted diagnostics copied to clipboard.".into());
+        cx.notify();
+    }
+
+    fn launch_pair_invite_terminal(&mut self, cx: &mut Context<Self>) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let Some(dir) = exe.parent() else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        let agent = dir.join("easyconnect-agent.exe");
+        #[cfg(not(target_os = "windows"))]
+        let agent = dir.join("easyconnect-agent");
+        if !agent.is_file() {
+            self.status_note = Some("Agent binary not found next to UI.".into());
+            cx.notify();
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("cmd.exe")
+                .args([
+                    "/c",
+                    "start",
+                    "EasyConnect Pairing",
+                    "cmd.exe",
+                    "/k",
+                    &format!("\"{}\" pair-invite --bind 0.0.0.0:44550", agent.display()),
+                ])
+                .spawn();
+        }
+        self.status_note = Some("Opened local pairing invite session (single-use, 120s).".into());
         cx.notify();
     }
 
@@ -1156,7 +1223,19 @@ impl EasyConnectView {
                     .items_center()
                     .justify_between()
                     .child(dir_pills)
-                    .child(time_pills),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(time_pills)
+                            .child(self.chip_btn(
+                                ("open-recv", 0),
+                                "Open folder",
+                                false,
+                                cx.listener(|v, _, _, cx| v.open_receive_folder(cx)),
+                            )),
+                    ),
             )
             .child(list)
     }
@@ -1291,19 +1370,31 @@ impl EasyConnectView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(
-                                Icon::new(L::Wifi)
-                                    .size(px(15.))
-                                    .text_color(to_hsla(aqua)),
-                            )
+                            .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(p.text))
-                                    .child("Visibility"),
-                            ),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        Icon::new(L::Wifi)
+                                            .size(px(15.))
+                                            .text_color(to_hsla(aqua)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_hsla(p.text))
+                                            .child("Visibility"),
+                                    ),
+                            )
+                            .child(self.chip_btn(
+                                ("btn-pair-invite", 0),
+                                "New pairing invite",
+                                true,
+                                cx.listener(|v, _, _, cx| v.launch_pair_invite_terminal(cx)),
+                            )),
                     )
                     .child(vis_row),
             );
@@ -1542,6 +1633,23 @@ impl EasyConnectView {
             ));
         }
 
+        let mut opacity_row = div().flex().flex_wrap().gap(px(6.));
+        for (idx, &(lbl, val)) in [("60%", 0.60f32), ("75%", 0.75), ("85%", 0.85), ("100%", 1.0)]
+            .iter()
+            .enumerate()
+        {
+            let active = (self.ui_settings.theme.opacity - val).abs() < 0.04;
+            opacity_row = opacity_row.child(self.chip_btn(
+                ("opacity", idx),
+                lbl,
+                active,
+                cx.listener(move |v, _, window, cx| {
+                    v.ui_settings.theme.opacity = val;
+                    v.apply_and_save_theme(window, cx);
+                }),
+            ));
+        }
+
         div()
             .flex()
             .flex_col()
@@ -1560,22 +1668,84 @@ impl EasyConnectView {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
-                            .child(
-                                Icon::new(L::Gauge)
-                                    .size(px(15.))
-                                    .text_color(to_hsla(p.accent)),
-                            )
+                            .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(p.text))
-                                    .child("Performance & Startup"),
-                            ),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        Icon::new(L::Gauge)
+                                            .size(px(15.))
+                                            .text_color(to_hsla(p.accent)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_hsla(p.text))
+                                            .child("Performance & Startup"),
+                                    ),
+                            )
+                            .child(self.chip_btn(
+                                ("copy-diag", 0),
+                                "Copy diagnostics",
+                                false,
+                                cx.listener(|v, _, _, cx| v.copy_diagnostics(cx)),
+                            )),
                     )
                     .child(perf_row)
-                    .child(startup_row),
+                    .child(startup_row)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .pt(px(2.))
+                            .child(self.chip_btn(
+                                ("explorer-verb", 0),
+                                if self.explorer_enabled {
+                                    "Explorer menu: On"
+                                } else {
+                                    "Explorer menu: Off"
+                                },
+                                self.explorer_enabled,
+                                cx.listener(|v, _, _, cx| {
+                                    let res = if v.explorer_enabled {
+                                        explorer::unregister_current_user()
+                                    } else {
+                                        explorer::register_current_user()
+                                    };
+                                    match res {
+                                        Ok(()) => {
+                                            v.explorer_enabled = explorer::is_registered();
+                                            v.status_note = Some(if v.explorer_enabled {
+                                                "Added 'Send with EasyConnect' to Explorer (current user).".into()
+                                            } else {
+                                                "Removed Explorer menu entry.".into()
+                                            });
+                                        }
+                                        Err(e) => v.status_note = Some(e),
+                                    }
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(self.chip_btn(
+                                ("sound", 0),
+                                if self.ui_settings.completion_sound {
+                                    "Completion sound: On"
+                                } else {
+                                    "Completion sound: Off"
+                                },
+                                self.ui_settings.completion_sound,
+                                cx.listener(|v, _, _, cx| {
+                                    v.ui_settings.completion_sound =
+                                        !v.ui_settings.completion_sound;
+                                    v.save_settings();
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -1647,6 +1817,7 @@ impl EasyConnectView {
                     .child(theme_grid)
                     .child(glass_row)
                     .child(backdrop_grid)
+                    .child(opacity_row)
                     .child(
                         div()
                             .flex()
