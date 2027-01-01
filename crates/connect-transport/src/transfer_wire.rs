@@ -1,6 +1,7 @@
 //! Streaming EasyDrop file transfer over QUIC unidirectional streams with pipelined
-//! disk I/O, single-pass BLAKE3 verification, bounded parallel streams, resume, and staging cleanup.
+//! disk I/O, overlapped BLAKE3 verification, bounded parallel streams, resume, and staging cleanup.
 
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,16 +13,16 @@ use connect_protocol::{
     TransferOffer, TransferOutcome, TransferReject, read_frame, write_frame,
 };
 use connect_transfer::{
-    CHUNK_SIZE, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES, available_disk_bytes, cleanup_staging_dir,
-    finalize_verified_file, staging_path_for, unique_destination_path, validate_manifest,
-    validate_relative_path,
+    CHUNK_SIZE, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES, available_disk_bytes, blake3_file,
+    cleanup_staging_dir, finalize_verified_file, staging_path_for, unique_destination_path,
+    validate_manifest, validate_relative_path,
 };
 use tokio::sync::mpsc;
 
 /// Bounded number of files streamed simultaneously in a multi-file batch (e.g. photo bursts).
 pub const MAX_PARALLEL_STREAMS: usize = 4;
 
-/// Bounded queue depth between blocking disk I/O and async QUIC streams (4 × 512 KiB = 2 MiB/stream).
+/// Bounded queue depth between blocking disk I/O and async QUIC streams.
 const PIPE_DEPTH: usize = 4;
 
 /// Privacy-safe stage timing metrics for an outgoing EasyDrop transfer (no names or paths).
@@ -32,6 +33,18 @@ pub struct TransferTimings {
     pub offer_ms: u128,
     pub first_byte_ms: Option<u128>,
     pub last_byte_ms: u128,
+    pub total_ms: u128,
+}
+
+/// Privacy-safe stage timing metrics for an incoming EasyDrop transfer (no names or paths).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReceiveTimings {
+    pub bytes_received: u64,
+    pub item_count: usize,
+    pub first_read_ms: Option<u128>,
+    pub last_write_ms: u128,
+    pub verify_ms: u128,
+    pub publish_ms: u128,
     pub total_ms: u128,
 }
 
@@ -110,7 +123,6 @@ pub async fn send_sources_timed(
     let mut resumed_bytes = 0u64;
     let mut first_byte_ms: Option<u128> = None;
 
-    // Collect regular file tasks and run up to MAX_PARALLEL_STREAMS concurrently.
     let mut pending: Vec<(usize, u64, u64, TransferSource)> = Vec::new();
     for (idx, (item, src_opt)) in items.iter().zip(sources).enumerate() {
         if item.dir {
@@ -131,7 +143,7 @@ pub async fn send_sources_timed(
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_STREAMS));
     let mut join_set = tokio::task::JoinSet::new();
 
-    for (idx, _size, offset, src) in pending {
+    for (idx, size, offset, src) in pending {
         let permit = sem
             .clone()
             .acquire_owned()
@@ -141,7 +153,7 @@ pub async fn send_sources_timed(
         let tx_id = transfer_id.to_string();
         join_set.spawn(async move {
             let _permit = permit;
-            let res = stream_one_file(&conn_c, &tx_id, idx as u32, offset, src, start).await;
+            let res = stream_one_file(&conn_c, &tx_id, idx as u32, size, offset, src, start).await;
             (idx, res)
         });
     }
@@ -203,6 +215,7 @@ async fn stream_one_file(
     conn: &quinn::Connection,
     transfer_id: &str,
     item_index: u32,
+    expected_size: u64,
     offset: u64,
     src: TransferSource,
     start: Instant,
@@ -218,6 +231,7 @@ async fn stream_one_file(
     };
     write_frame(&mut stream, &hdr, MAX_CONTROL_FRAME).await?;
 
+    let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let reader_handle = tokio::task::spawn_blocking(move || -> Result<String> {
         let mut file = match src {
@@ -229,9 +243,8 @@ async fn stream_one_file(
         };
         let mut hasher = blake3::Hasher::new();
 
-        // On resume, fold already-received prefix into the hash without sending it.
         if offset > 0 {
-            let mut prefix_buf = vec![0u8; CHUNK_SIZE];
+            let mut prefix_buf = vec![0u8; chunk_cap];
             let mut remaining = offset;
             while remaining > 0 {
                 let to_read = (remaining as usize).min(prefix_buf.len());
@@ -247,7 +260,7 @@ async fn stream_one_file(
         }
 
         loop {
-            let mut chunk = vec![0u8; CHUNK_SIZE];
+            let mut chunk = vec![0u8; chunk_cap];
             let n = file.read(&mut chunk)?;
             if n == 0 {
                 break;
@@ -281,18 +294,6 @@ async fn stream_one_file(
         .await
         .map_err(|e| ConnectError::Transport(format!("reader task join: {e}")))??;
     Ok((hash, sent, first_byte_ms))
-}
-
-/// Privacy-safe stage timing metrics for an incoming EasyDrop transfer (no names or paths).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ReceiveTimings {
-    pub bytes_received: u64,
-    pub item_count: usize,
-    pub first_read_ms: Option<u128>,
-    pub last_write_ms: u128,
-    pub verify_ms: u128,
-    pub publish_ms: u128,
-    pub total_ms: u128,
 }
 
 /// Receive a transfer offer, validate paths & quota, support `.ecpart` resume, verify BLAKE3, and finalize.
@@ -333,10 +334,7 @@ where
         }
     };
 
-    let (id, bytes, count, timings) =
-        receive_transfer_offer_timed(conn, ctrl_send, ctrl_recv, offer, dest_root, approve, start)
-            .await?;
-    Ok((id, bytes, count, timings))
+    receive_transfer_offer_timed(conn, ctrl_send, ctrl_recv, offer, dest_root, approve, start).await
 }
 
 /// Process an already-read [`TransferOffer`] on an accepted bidirectional control stream.
@@ -449,13 +447,17 @@ where
         &mut ctrl_send,
         &Message::TransferAccept(TransferAccept {
             transfer_id: offer.transfer_id.clone(),
-            resume_offsets,
+            resume_offsets: resume_offsets.clone(),
         }),
         MAX_CONTROL_FRAME,
     )
     .await?;
 
-    // Accept up to MAX_PARALLEL_STREAMS file streams concurrently, each with pipelined disk writes.
+    // Track seen item indices (reject duplicates) and collect verified hashes as files close.
+    let mut seen_indices = HashSet::with_capacity(expected_files);
+    let mut computed_hashes: Vec<Option<String>> = vec![None; offer.items.len()];
+    let mut first_read_ms: Option<u128> = None;
+
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_STREAMS));
     let mut join_set = tokio::task::JoinSet::new();
 
@@ -468,15 +470,28 @@ where
         if hdr.transfer_id != offer.transfer_id {
             return Err(ConnectError::Protocol("mismatched transfer_id".into()));
         }
+        let idx = hdr.item_index as usize;
+        if !seen_indices.insert(idx) {
+            return Err(ConnectError::Protocol(format!(
+                "duplicate stream for item index {idx}"
+            )));
+        }
         let item = offer
             .items
-            .get(hdr.item_index as usize)
+            .get(idx)
             .ok_or_else(|| ConnectError::Protocol("invalid item index".into()))?;
         if item.dir {
             return Err(ConnectError::Protocol(
                 "file stream targets directory".into(),
             ));
         }
+        if hdr.offset != resume_offsets[idx] {
+            return Err(ConnectError::Protocol(format!(
+                "inconsistent resume offset for item {idx}: got {}, expected {}",
+                hdr.offset, resume_offsets[idx]
+            )));
+        }
+
         let rel = validate_relative_path(&item.path)?;
         let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
         let expected_size = item.size;
@@ -489,15 +504,22 @@ where
 
         join_set.spawn(async move {
             let _permit = permit;
-            receive_one_file(recv, stage, offset, expected_size).await
+            let res = receive_one_file(recv, stage, offset, expected_size, start).await;
+            (idx, res)
         });
     }
 
     while let Some(joined) = join_set.join_next().await {
-        joined.map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))??;
+        let (idx, res) =
+            joined.map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))?;
+        let (hash, item_first_ms) = res?;
+        computed_hashes[idx] = Some(hash);
+        if let Some(ms) = item_first_ms {
+            first_read_ms = Some(first_read_ms.map_or(ms, |prev| prev.min(ms)));
+        }
     }
-
     let last_write_ms = start.elapsed().as_millis();
+
     let done = match read_frame::<_, Message>(&mut ctrl_recv, MAX_FRAME).await? {
         Message::TransferDone(d) => d,
         other => {
@@ -521,8 +543,42 @@ where
         return Err(ConnectError::Protocol("hash count mismatch".into()));
     }
 
+    // Verify digests against the overlapped hashes computed during receive (no extra disk pass!).
     let verify_start = Instant::now();
     for (idx, item) in offer.items.iter().enumerate() {
+        if item.dir {
+            continue;
+        }
+        let rel = validate_relative_path(&item.path)?;
+        let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
+        let expected = &done.blake3_hashes[idx];
+        let actual_ok = computed_hashes[idx]
+            .as_deref()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected));
+        if !actual_ok {
+            let _ = std::fs::remove_file(&stage);
+            let err = ConnectError::IntegrityMismatch {
+                path: dest_root.join(&rel).display().to_string(),
+            };
+            let _ = write_frame(
+                &mut ctrl_send,
+                &Message::TransferOutcome(TransferOutcome {
+                    transfer_id: offer.transfer_id.clone(),
+                    ok: false,
+                    error: Some(err.to_string()),
+                }),
+                MAX_CONTROL_FRAME,
+            )
+            .await;
+            let _ = ctrl_send.finish();
+            return Err(err);
+        }
+    }
+    let verify_ms = verify_start.elapsed().as_millis();
+
+    // Publish all verified staged files atomically and remove the empty staging directory.
+    let publish_start = Instant::now();
+    for item in &offer.items {
         let rel = validate_relative_path(&item.path)?;
         if item.dir {
             tokio::fs::create_dir_all(dest_root.join(&rel)).await?;
@@ -530,24 +586,19 @@ where
         }
         let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
         let final_dest = unique_destination_path(dest_root, &rel);
-        if let Err(e) = finalize_verified_file(&stage, &final_dest, &done.blake3_hashes[idx]) {
-            let _ = write_frame(
-                &mut ctrl_send,
-                &Message::TransferOutcome(TransferOutcome {
-                    transfer_id: offer.transfer_id.clone(),
-                    ok: false,
-                    error: Some(e.to_string()),
-                }),
-                MAX_CONTROL_FRAME,
-            )
-            .await;
-            let _ = ctrl_send.finish();
-            return Err(e);
+        if let Some(parent) = final_dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::rename(&stage, &final_dest).is_err() {
+            // Cross-filesystem fallback still checks integrity via finalize_verified_file.
+            let expected = &done.blake3_hashes[offer
+                .items
+                .iter()
+                .position(|i| i.path == item.path)
+                .unwrap_or(0)];
+            finalize_verified_file(&stage, &final_dest, expected)?;
         }
     }
-    let verify_ms = verify_start.elapsed().as_millis();
-
-    let publish_start = Instant::now();
     cleanup_staging_dir(dest_root, &offer.transfer_id);
     let publish_ms = publish_start.elapsed().as_millis();
 
@@ -566,7 +617,7 @@ where
     let timings = ReceiveTimings {
         bytes_received: total_bytes,
         item_count: offer.items.len(),
-        first_read_ms: None,
+        first_read_ms,
         last_write_ms,
         verify_ms,
         publish_ms,
@@ -576,6 +627,7 @@ where
         target: "easydrop_rx_perf",
         bytes_received = timings.bytes_received,
         item_count = timings.item_count,
+        first_read_ms = ?timings.first_read_ms,
         last_write_ms = timings.last_write_ms,
         verify_ms = timings.verify_ms,
         publish_ms = timings.publish_ms,
@@ -586,17 +638,19 @@ where
     Ok((offer.transfer_id, total_bytes, offer.items.len(), timings))
 }
 
-/// Pipelined single-file receiver: drains `quinn::RecvStream` into a bounded channel while a
-/// blocking writer flushes previous chunks to disk concurrently.
+/// Pipelined single-file receiver with inline BLAKE3 hashing on fresh files (`offset == 0`)
+/// and full staged-file readback verification on resumed files (`offset > 0`).
 async fn receive_one_file(
     mut recv: quinn::RecvStream,
     stage: PathBuf,
     offset: u64,
     expected_size: u64,
-) -> Result<()> {
+    start: Instant,
+) -> Result<(String, Option<u128>)> {
+    let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
     let stage_c = stage.clone();
-    let writer_handle = tokio::task::spawn_blocking(move || -> Result<()> {
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<String> {
         if let Some(parent) = stage_c.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -610,16 +664,27 @@ async fn receive_one_file(
         } else {
             file.set_len(0)?;
         }
+        let mut hasher = (offset == 0).then(blake3::Hasher::new);
         while let Some(chunk) = rx.blocking_recv() {
+            if let Some(h) = hasher.as_mut() {
+                h.update(&chunk);
+            }
             file.write_all(&chunk)?;
         }
         file.flush()?;
-        Ok(())
+        drop(file);
+
+        // Fresh files were hashed inline during write; resumed files verify full staged content.
+        match hasher {
+            Some(h) => Ok(h.finalize().to_hex().to_string()),
+            None => blake3_file(&stage_c),
+        }
     });
 
     let mut received = offset;
+    let mut first_read_ms: Option<u128> = None;
     loop {
-        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut buf = vec![0u8; chunk_cap];
         let mut filled = 0usize;
         while filled < buf.len() {
             match recv
@@ -628,7 +693,12 @@ async fn receive_one_file(
                 .map_err(|e| ConnectError::Transport(format!("stream read: {e}")))?
             {
                 Some(0) | None => break,
-                Some(n) => filled += n,
+                Some(n) => {
+                    if first_read_ms.is_none() {
+                        first_read_ms = Some(start.elapsed().as_millis());
+                    }
+                    filled += n;
+                }
             }
         }
         if filled == 0 {
@@ -649,9 +719,18 @@ async fn receive_one_file(
         }
     }
     drop(tx);
-    writer_handle
+
+    let hash = writer_handle
         .await
-        .map_err(|e| ConnectError::Transport(format!("writer task join: {e}")))?
+        .map_err(|e| ConnectError::Transport(format!("writer task join: {e}")))??;
+
+    if received != expected_size {
+        let _ = std::fs::remove_file(&stage);
+        return Err(ConnectError::Protocol(format!(
+            "short file transfer: received {received} bytes, expected {expected_size}"
+        )));
+    }
+    Ok((hash, first_read_ms))
 }
 
 fn now_unix() -> i64 {
