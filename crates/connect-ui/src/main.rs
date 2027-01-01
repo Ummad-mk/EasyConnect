@@ -36,6 +36,25 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn sync_component_theme(palette: Palette, cx: &mut App) {
+    use gpui_kit::component::theme::{Theme, ThemeMode};
+    let mode = if palette.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    Theme::change(mode, None, cx);
+    Theme::update(cx, |t| {
+        t.background = transparent_black();
+        t.title_bar = transparent_black();
+        t.title_bar_border = to_hsla(palette.divider);
+        t.foreground = to_hsla(palette.text);
+        t.danger = rgb(0xC42B1C).into();
+        t.danger_active = rgb(0xB3271A).into();
+        t.danger_foreground = white();
+    });
+}
+
 fn tab_icon(tab: NavTab) -> L {
     match tab {
         NavTab::Send => L::Send,
@@ -130,6 +149,7 @@ impl EasyConnectView {
             self.palette,
         );
         window.set_background_appearance(bg);
+        sync_component_theme(self.palette, cx);
         let _ = self.ui_settings.save();
         cx.notify();
     }
@@ -2258,6 +2278,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            sync_component_theme(initial_palette, cx);
             let size_pair = if share_mode {
                 (px(680.), px(480.))
             } else {
