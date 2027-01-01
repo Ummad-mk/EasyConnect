@@ -1,6 +1,8 @@
 //! OS-backed private key sealing trait and Windows DPAPI implementation.
 
-use connect_core::{ConnectError, Result};
+#[cfg(target_os = "windows")]
+use connect_core::ConnectError;
+use connect_core::Result;
 
 /// Seals and unseals device private key material for storage at rest.
 pub trait KeyStore: Send + Sync {
