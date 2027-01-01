@@ -1,5 +1,5 @@
-//! Streaming EasyDrop file transfer over QUIC unidirectional streams with pipelined
-//! disk I/O, overlapped BLAKE3 verification, bounded parallel streams, resume, and staging cleanup.
+//! Streaming EasyDrop file transfer over QUIC unidirectional streams with recycled buffer
+//! pools, overlapped BLAKE3 verification, bounded parallel streams, resume, and staging cleanup.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 /// Bounded number of files streamed simultaneously in a multi-file batch (e.g. photo bursts).
 pub const MAX_PARALLEL_STREAMS: usize = 4;
 
-/// Bounded queue depth between blocking disk I/O and async QUIC streams.
+/// Number of recycled buffers per stream pipeline (4 × 512 KiB = 2 MiB ceiling per stream).
 const PIPE_DEPTH: usize = 4;
 
 /// Privacy-safe stage timing metrics for an outgoing EasyDrop transfer (no names or paths).
@@ -87,7 +87,20 @@ pub async fn send_sources_timed(
     items: &[TransferItem],
     sources: Vec<Option<TransferSource>>,
 ) -> Result<TransferTimings> {
+    send_sources_timed_with_concurrency(conn, transfer_id, items, sources, MAX_PARALLEL_STREAMS)
+        .await
+}
+
+/// Same as [`send_sources_timed`], with an explicit bounded stream concurrency cap.
+pub async fn send_sources_timed_with_concurrency(
+    conn: &quinn::Connection,
+    transfer_id: &str,
+    items: &[TransferItem],
+    sources: Vec<Option<TransferSource>>,
+    max_concurrency: usize,
+) -> Result<TransferTimings> {
     let start = Instant::now();
+    let max_conc = max_concurrency.clamp(1, 16);
     let total_bytes = validate_manifest(items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)?;
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()
@@ -123,7 +136,8 @@ pub async fn send_sources_timed(
     let mut resumed_bytes = 0u64;
     let mut first_byte_ms: Option<u128> = None;
 
-    let mut pending: Vec<(usize, u64, u64, TransferSource)> = Vec::new();
+    let mut join_set = tokio::task::JoinSet::new();
+
     for (idx, (item, src_opt)) in items.iter().zip(sources).enumerate() {
         if item.dir {
             continue;
@@ -137,32 +151,36 @@ pub async fn send_sources_timed(
             .unwrap_or(0)
             .min(item.size);
         resumed_bytes = resumed_bytes.saturating_add(offset);
-        pending.push((idx, item.size, offset, src));
-    }
 
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_STREAMS));
-    let mut join_set = tokio::task::JoinSet::new();
+        // Drain completed tasks before exceeding `max_conc` so memory stays bounded on large batches.
+        while join_set.len() >= max_conc {
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            let (done_idx, res) =
+                joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
+            let (hash, sent, item_first_ms) = res?;
+            hashes[done_idx] = hash;
+            bytes_sent = bytes_sent.saturating_add(sent);
+            if let Some(ms) = item_first_ms {
+                first_byte_ms = Some(first_byte_ms.map_or(ms, |prev| prev.min(ms)));
+            }
+        }
 
-    for (idx, size, offset, src) in pending {
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ConnectError::Cancelled)?;
         let conn_c = conn.clone();
         let tx_id = transfer_id.to_string();
+        let size = item.size;
         join_set.spawn(async move {
-            let _permit = permit;
             let res = stream_one_file(&conn_c, &tx_id, idx as u32, size, offset, src, start).await;
             (idx, res)
         });
     }
 
     while let Some(joined) = join_set.join_next().await {
-        let (idx, res) =
+        let (done_idx, res) =
             joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
         let (hash, sent, item_first_ms) = res?;
-        hashes[idx] = hash;
+        hashes[done_idx] = hash;
         bytes_sent = bytes_sent.saturating_add(sent);
         if let Some(ms) = item_first_ms {
             first_byte_ms = Some(first_byte_ms.map_or(ms, |prev| prev.min(ms)));
@@ -209,8 +227,7 @@ pub async fn send_sources_timed(
     }
 }
 
-/// Pipelined single-file sender: a blocking thread reads & hashes chunks into a bounded
-/// channel while the async task writes the previous chunk onto the QUIC stream concurrently.
+/// Pipelined single-file sender with a recycled bounded buffer pool (zero steady-state allocs).
 async fn stream_one_file(
     conn: &quinn::Connection,
     transfer_id: &str,
@@ -232,7 +249,17 @@ async fn stream_one_file(
     write_frame(&mut stream, &hdr, MAX_CONTROL_FRAME).await?;
 
     let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
+    let pool_slots = if expected_size <= CHUNK_SIZE as u64 {
+        1
+    } else {
+        PIPE_DEPTH
+    };
+    let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
+    let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
+    for _ in 0..pool_slots {
+        let _ = free_tx.try_send(vec![0u8; chunk_cap]);
+    }
+
     let reader_handle = tokio::task::spawn_blocking(move || -> Result<String> {
         let mut file = match src {
             TransferSource::Path(p) => File::open(p)?,
@@ -260,14 +287,17 @@ async fn stream_one_file(
         }
 
         loop {
-            let mut chunk = vec![0u8; chunk_cap];
+            let Some(mut chunk) = free_rx.blocking_recv() else {
+                break;
+            };
+            chunk.resize(chunk_cap, 0);
             let n = file.read(&mut chunk)?;
             if n == 0 {
                 break;
             }
             chunk.truncate(n);
             hasher.update(&chunk);
-            if tx.blocking_send(chunk).is_err() {
+            if data_tx.blocking_send(chunk).is_err() {
                 break;
             }
         }
@@ -276,7 +306,7 @@ async fn stream_one_file(
 
     let mut sent = 0u64;
     let mut first_byte_ms: Option<u128> = None;
-    while let Some(chunk) = rx.recv().await {
+    while let Some(chunk) = data_rx.recv().await {
         stream
             .write_all(&chunk)
             .await
@@ -285,7 +315,9 @@ async fn stream_one_file(
             first_byte_ms = Some(start.elapsed().as_millis());
         }
         sent = sent.saturating_add(chunk.len() as u64);
+        let _ = free_tx.try_send(chunk);
     }
+    drop(free_tx);
     stream
         .finish()
         .map_err(|e| ConnectError::Transport(format!("stream finish: {e}")))?;
@@ -427,20 +459,32 @@ where
         return Err(ConnectError::Cancelled);
     }
 
+    // Validate & normalize paths once; cache staging paths and resume offsets.
+    let mut normalized_paths = Vec::with_capacity(offer.items.len());
+    let mut staging_paths = Vec::with_capacity(offer.items.len());
     let mut resume_offsets = Vec::with_capacity(offer.items.len());
     let mut expected_files = 0usize;
+    let mut created_stage_dirs: HashSet<PathBuf> = HashSet::new();
+
     for item in &offer.items {
+        let rel = validate_relative_path(&item.path)?;
+        let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
         if item.dir {
             resume_offsets.push(0);
         } else {
             expected_files += 1;
-            let rel = validate_relative_path(&item.path)?;
-            let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
             let existing = std::fs::metadata(&stage)
                 .map(|m| m.len().min(item.size))
                 .unwrap_or(0);
+            if let Some(parent) = stage.parent()
+                && created_stage_dirs.insert(parent.to_path_buf())
+            {
+                std::fs::create_dir_all(parent)?;
+            }
             resume_offsets.push(existing);
         }
+        normalized_paths.push(rel);
+        staging_paths.push(stage);
     }
 
     write_frame(
@@ -453,15 +497,26 @@ where
     )
     .await?;
 
-    // Track seen item indices (reject duplicates) and collect verified hashes as files close.
     let mut seen_indices = HashSet::with_capacity(expected_files);
     let mut computed_hashes: Vec<Option<String>> = vec![None; offer.items.len()];
     let mut first_read_ms: Option<u128> = None;
-
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_STREAMS));
     let mut join_set = tokio::task::JoinSet::new();
 
     for _ in 0..expected_files {
+        // Keep active receive workers bounded so 1,000+ file batches stay flat in memory.
+        while join_set.len() >= MAX_PARALLEL_STREAMS {
+            let Some(joined) = join_set.join_next().await else {
+                break;
+            };
+            let (done_idx, res) = joined
+                .map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))?;
+            let (hash, item_first_ms) = res?;
+            computed_hashes[done_idx] = Some(hash);
+            if let Some(ms) = item_first_ms {
+                first_read_ms = Some(first_read_ms.map_or(ms, |prev| prev.min(ms)));
+            }
+        }
+
         let mut recv = conn
             .accept_uni()
             .await
@@ -492,28 +547,20 @@ where
             )));
         }
 
-        let rel = validate_relative_path(&item.path)?;
-        let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
+        let stage = staging_paths[idx].clone();
         let expected_size = item.size;
         let offset = hdr.offset;
-        let permit = sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ConnectError::Cancelled)?;
-
         join_set.spawn(async move {
-            let _permit = permit;
             let res = receive_one_file(recv, stage, offset, expected_size, start).await;
             (idx, res)
         });
     }
 
     while let Some(joined) = join_set.join_next().await {
-        let (idx, res) =
+        let (done_idx, res) =
             joined.map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))?;
         let (hash, item_first_ms) = res?;
-        computed_hashes[idx] = Some(hash);
+        computed_hashes[done_idx] = Some(hash);
         if let Some(ms) = item_first_ms {
             first_read_ms = Some(first_read_ms.map_or(ms, |prev| prev.min(ms)));
         }
@@ -543,22 +590,19 @@ where
         return Err(ConnectError::Protocol("hash count mismatch".into()));
     }
 
-    // Verify digests against the overlapped hashes computed during receive (no extra disk pass!).
     let verify_start = Instant::now();
     for (idx, item) in offer.items.iter().enumerate() {
         if item.dir {
             continue;
         }
-        let rel = validate_relative_path(&item.path)?;
-        let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
         let expected = &done.blake3_hashes[idx];
         let actual_ok = computed_hashes[idx]
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case(expected));
         if !actual_ok {
-            let _ = std::fs::remove_file(&stage);
+            let _ = std::fs::remove_file(&staging_paths[idx]);
             let err = ConnectError::IntegrityMismatch {
-                path: dest_root.join(&rel).display().to_string(),
+                path: dest_root.join(&normalized_paths[idx]).display().to_string(),
             };
             let _ = write_frame(
                 &mut ctrl_send,
@@ -576,27 +620,27 @@ where
     }
     let verify_ms = verify_start.elapsed().as_millis();
 
-    // Publish all verified staged files atomically and remove the empty staging directory.
+    // Publish all verified staged files, caching created destination directories.
     let publish_start = Instant::now();
-    for item in &offer.items {
-        let rel = validate_relative_path(&item.path)?;
+    let mut created_dest_dirs: HashSet<PathBuf> = HashSet::new();
+    for (idx, item) in offer.items.iter().enumerate() {
+        let rel = &normalized_paths[idx];
         if item.dir {
-            tokio::fs::create_dir_all(dest_root.join(&rel)).await?;
+            let dir_path = dest_root.join(rel);
+            if created_dest_dirs.insert(dir_path.clone()) {
+                std::fs::create_dir_all(&dir_path)?;
+            }
             continue;
         }
-        let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
-        let final_dest = unique_destination_path(dest_root, &rel);
-        if let Some(parent) = final_dest.parent() {
+        let stage = &staging_paths[idx];
+        let final_dest = unique_destination_path(dest_root, rel);
+        if let Some(parent) = final_dest.parent()
+            && created_dest_dirs.insert(parent.to_path_buf())
+        {
             std::fs::create_dir_all(parent)?;
         }
-        if std::fs::rename(&stage, &final_dest).is_err() {
-            // Cross-filesystem fallback still checks integrity via finalize_verified_file.
-            let expected = &done.blake3_hashes[offer
-                .items
-                .iter()
-                .position(|i| i.path == item.path)
-                .unwrap_or(0)];
-            finalize_verified_file(&stage, &final_dest, expected)?;
+        if std::fs::rename(stage, &final_dest).is_err() {
+            finalize_verified_file(stage, &final_dest, &done.blake3_hashes[idx])?;
         }
     }
     cleanup_staging_dir(dest_root, &offer.transfer_id);
@@ -638,8 +682,7 @@ where
     Ok((offer.transfer_id, total_bytes, offer.items.len(), timings))
 }
 
-/// Pipelined single-file receiver with inline BLAKE3 hashing on fresh files (`offset == 0`)
-/// and full staged-file readback verification on resumed files (`offset > 0`).
+/// Pipelined single-file receiver with recycled buffer pool and inline BLAKE3 hashing.
 async fn receive_one_file(
     mut recv: quinn::RecvStream,
     stage: PathBuf,
@@ -648,12 +691,19 @@ async fn receive_one_file(
     start: Instant,
 ) -> Result<(String, Option<u128>)> {
     let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
+    let pool_slots = if expected_size <= CHUNK_SIZE as u64 {
+        1
+    } else {
+        PIPE_DEPTH
+    };
+    let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
+    let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
+    for _ in 0..pool_slots {
+        let _ = free_tx.try_send(vec![0u8; chunk_cap]);
+    }
+
     let stage_c = stage.clone();
     let writer_handle = tokio::task::spawn_blocking(move || -> Result<String> {
-        if let Some(parent) = stage_c.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -665,16 +715,16 @@ async fn receive_one_file(
             file.set_len(0)?;
         }
         let mut hasher = (offset == 0).then(blake3::Hasher::new);
-        while let Some(chunk) = rx.blocking_recv() {
+        while let Some(chunk) = data_rx.blocking_recv() {
             if let Some(h) = hasher.as_mut() {
                 h.update(&chunk);
             }
             file.write_all(&chunk)?;
+            let _ = free_tx.try_send(chunk);
         }
         file.flush()?;
         drop(file);
 
-        // Fresh files were hashed inline during write; resumed files verify full staged content.
         match hasher {
             Some(h) => Ok(h.finalize().to_hex().to_string()),
             None => blake3_file(&stage_c),
@@ -684,7 +734,10 @@ async fn receive_one_file(
     let mut received = offset;
     let mut first_read_ms: Option<u128> = None;
     loop {
-        let mut buf = vec![0u8; chunk_cap];
+        let Some(mut buf) = free_rx.recv().await else {
+            break;
+        };
+        buf.resize(chunk_cap, 0);
         let mut filled = 0usize;
         while filled < buf.len() {
             match recv
@@ -707,18 +760,18 @@ async fn receive_one_file(
         buf.truncate(filled);
         received = received.saturating_add(filled as u64);
         if received > expected_size {
-            drop(tx);
+            drop(data_tx);
             let _ = writer_handle.await;
             let _ = std::fs::remove_file(&stage);
             return Err(ConnectError::QuotaExceeded(
                 "file exceeded offered size".into(),
             ));
         }
-        if tx.send(buf).await.is_err() {
+        if data_tx.send(buf).await.is_err() {
             break;
         }
     }
-    drop(tx);
+    drop(data_tx);
 
     let hash = writer_handle
         .await
