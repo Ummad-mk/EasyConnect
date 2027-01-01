@@ -58,7 +58,7 @@ data class PeerItem(
 class MainActivity : ComponentActivity() {
     private val worker = Executors.newSingleThreadExecutor()
     private var multicastLock: WifiManager.MulticastLock? = null
-    private var sharedUriState = mutableStateOf<Uri?>(null)
+    private var sharedUrisState = mutableStateOf<List<Uri>>(emptyList())
     private var sharedTextState = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -77,10 +77,10 @@ class MainActivity : ComponentActivity() {
                     stateDir = stateDir,
                     inboxDir = inboxDir,
                     worker = worker,
-                    sharedUri = sharedUriState.value,
+                    sharedUris = sharedUrisState.value,
                     sharedText = sharedTextState.value,
                     onClearShared = {
-                        sharedUriState.value = null
+                        sharedUrisState.value = emptyList()
                         sharedTextState.value = null
                     },
                     onMulticastNeeded = { enable -> setMulticastLock(enable) },
@@ -95,17 +95,31 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureShareIntent(intent: Intent?) {
-        if (intent?.action != Intent.ACTION_SEND) return
-        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_STREAM)
-        }
-        if (uri != null) {
-            sharedUriState.value = uri
-        } else {
-            sharedTextState.value = intent.getStringExtra(Intent.EXTRA_TEXT)
+        when (intent?.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (uri != null) {
+                    sharedUrisState.value = listOf(uri)
+                } else {
+                    sharedTextState.value = intent.getStringExtra(Intent.EXTRA_TEXT)
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    sharedUrisState.value = uris
+                }
+            }
         }
     }
 
@@ -136,7 +150,7 @@ private fun EasyConnectScreen(
     stateDir: String,
     inboxDir: String,
     worker: java.util.concurrent.ExecutorService,
-    sharedUri: Uri?,
+    sharedUris: List<Uri>,
     sharedText: String?,
     onClearShared: () -> Unit,
     onMulticastNeeded: (Boolean) -> Unit,
@@ -159,58 +173,78 @@ private fun EasyConnectScreen(
         }
     }
 
-    fun sendUriToPeer(peer: PeerItem, uri: Uri) {
+    fun sendUrisToPeer(peer: PeerItem, uris: List<Uri>) {
         val addr = peer.lastAddr
         if (addr.isNullOrBlank()) {
             statusText = "No cached address for ${peer.name}. Re-pair or start listener."
             return
         }
-        statusText = "Streaming file to ${peer.name}..."
+        statusText = "Streaming ${uris.size} item(s) to ${peer.name}..."
         worker.execute {
-            val meta = queryUriMeta(context, uri)
-            val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
-            val size = meta.second.takeIf { it >= 0L } ?: (pfd?.statSize ?: -1L)
-            val rawJson = if (pfd != null && size >= 0L) {
-                // Zero-copy: pass detached OS file descriptor straight to Rust pipelined QUIC sender.
-                NativeBridge.nativeSendFd(
-                    stateDir,
-                    addr,
-                    peer.deviceId,
-                    pfd.detachFd(),
-                    meta.first,
-                    size,
-                )
-            } else {
-                pfd?.close()
-                val copied = copyUriToCache(context, uri)
-                if (copied == null) {
-                    context.mainExecutor.execute { statusText = "Could not read selected file." }
-                    return@execute
+            val fds = ArrayList<Int>(uris.size)
+            val names = ArrayList<String>(uris.size)
+            val sizes = ArrayList<Long>(uris.size)
+            val fallbackFiles = ArrayList<File>()
+            try {
+                for (uri in uris) {
+                    val meta = queryUriMeta(context, uri)
+                    val pfd = runCatching {
+                        context.contentResolver.openFileDescriptor(uri, "r")
+                    }.getOrNull()
+                    val size = meta.second.takeIf { it >= 0L } ?: (pfd?.statSize ?: -1L)
+                    if (pfd != null && size >= 0L) {
+                        fds.add(pfd.detachFd())
+                        names.add(meta.first)
+                        sizes.add(size)
+                    } else {
+                        pfd?.close()
+                        val copied = copyUriToCache(context, uri)
+                        if (copied != null) fallbackFiles.add(copied)
+                    }
                 }
-                val r = NativeBridge.nativeSendFile(stateDir, addr, peer.deviceId, copied.absolutePath)
-                copied.delete()
-                r
-            }
-            val res = JSONObject(rawJson)
-            val msg = res.optString("message", "Done")
-            val firstMs = if (res.has("first_byte_ms") && !res.isNull("first_byte_ms")) {
-                " | first byte ${res.optLong("first_byte_ms")} ms"
-            } else {
-                ""
-            }
-            context.mainExecutor.execute {
-                statusText = if (res.optBoolean("ok")) "$msg$firstMs" else "Send failed: $msg"
-                onClearShared()
+                val rawJson = if (fds.isNotEmpty()) {
+                    NativeBridge.nativeSendFds(
+                        stateDir,
+                        addr,
+                        peer.deviceId,
+                        fds.toIntArray(),
+                        names.toTypedArray(),
+                        sizes.toLongArray(),
+                    )
+                } else if (fallbackFiles.isNotEmpty()) {
+                    NativeBridge.nativeSendFile(
+                        stateDir,
+                        addr,
+                        peer.deviceId,
+                        fallbackFiles.first().absolutePath,
+                    )
+                } else {
+                    """{"ok":false,"message":"Could not open selected file(s)"}"""
+                }
+                val res = JSONObject(rawJson)
+                val msg = res.optString("message", "Done")
+                val connMs = res.optLong("connect_ms", -1L)
+                val firstMs = res.optLong("first_byte_ms", -1L)
+                val detail = buildString {
+                    if (connMs >= 0) append(" | conn ${connMs}ms")
+                    if (firstMs >= 0) append(" | first ${firstMs}ms")
+                }
+                context.mainExecutor.execute {
+                    statusText = if (res.optBoolean("ok")) "$msg$detail" else "Send failed: $msg"
+                    onClearShared()
+                }
+            } finally {
+                fallbackFiles.forEach { it.delete() }
             }
         }
     }
 
     val filePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri ->
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
         val peer = pendingTarget
-        if (uri != null && peer != null) {
-            sendUriToPeer(peer, uri)
+        if (uris.isNotEmpty() && peer != null) {
+            sendUrisToPeer(peer, uris)
         }
     }
 
@@ -295,13 +329,24 @@ private fun EasyConnectScreen(
                 }
             }
 
-            if (sharedUri != null || !sharedText.isNullOrBlank()) {
+            if (sharedUris.isNotEmpty() || !sharedText.isNullOrBlank()) {
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp)) {
-                            Text("Shared item ready to send", fontWeight = FontWeight.SemiBold)
                             Text(
-                                sharedUri?.lastPathSegment ?: sharedText.orEmpty(),
+                                if (sharedUris.size > 1) {
+                                    "${sharedUris.size} shared files ready (single batch)"
+                                } else {
+                                    "Shared item ready to send"
+                                },
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                            Text(
+                                if (sharedUris.isNotEmpty()) {
+                                    sharedUris.first().lastPathSegment ?: "${sharedUris.size} items"
+                                } else {
+                                    sharedText.orEmpty()
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                             )
                             Text(
@@ -382,14 +427,14 @@ private fun EasyConnectScreen(
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button(onClick = {
-                                if (sharedUri != null) {
-                                    sendUriToPeer(peer, sharedUri)
+                                if (sharedUris.isNotEmpty()) {
+                                    sendUrisToPeer(peer, sharedUris)
                                 } else {
                                     pendingTarget = peer
                                     filePicker.launch(arrayOf("*/*"))
                                 }
                             }) {
-                                Text("Send File")
+                                Text(if (sharedUris.size > 1) "Send ${sharedUris.size}" else "Send Files")
                             }
                             OutlinedButton(onClick = {
                                 val addr = peer.lastAddr
