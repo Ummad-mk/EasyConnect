@@ -97,12 +97,47 @@ impl ActivityTimeFilter {
     }
 }
 
-/// Filter history entries by rolling 7-day retention, direction, and time window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityStatusFilter {
+    #[default]
+    All,
+    Completed,
+    Failed,
+}
+
+impl ActivityStatusFilter {
+    pub const ALL: &'static [ActivityStatusFilter] = &[
+        ActivityStatusFilter::All,
+        ActivityStatusFilter::Completed,
+        ActivityStatusFilter::Failed,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ActivityStatusFilter::All => "All status",
+            ActivityStatusFilter::Completed => "Completed",
+            ActivityStatusFilter::Failed => "Failed",
+        }
+    }
+}
+
+/// Filter history entries by rolling 7-day retention, direction, status, and time window.
+#[cfg(test)]
 pub fn filter_history(
     items: &[TransferHistoryItem],
     now_unix: i64,
     dir: ActivityDirectionFilter,
     time: ActivityTimeFilter,
+) -> Vec<TransferHistoryItem> {
+    filter_history_full(items, now_unix, dir, time, ActivityStatusFilter::All)
+}
+
+pub fn filter_history_full(
+    items: &[TransferHistoryItem],
+    now_unix: i64,
+    dir: ActivityDirectionFilter,
+    time: ActivityTimeFilter,
+    status: ActivityStatusFilter,
 ) -> Vec<TransferHistoryItem> {
     let retention_cutoff = now_unix.saturating_sub(HISTORY_RETENTION_SECS);
     let window_cutoff = now_unix.saturating_sub(time.window_secs());
@@ -115,8 +150,27 @@ pub fn filter_history(
             ActivityDirectionFilter::Sent => it.direction.eq_ignore_ascii_case("send"),
             ActivityDirectionFilter::Received => it.direction.eq_ignore_ascii_case("receive"),
         })
+        .filter(|it| match status {
+            ActivityStatusFilter::All => true,
+            ActivityStatusFilter::Completed => it.status == "ok",
+            ActivityStatusFilter::Failed => it.status != "ok",
+        })
         .cloned()
         .collect()
+}
+
+/// Honest progress fraction (0.0..=1.0): never shows 1.0 before `Completed`/`Verified`.
+pub fn progress_fraction(bytes_done: u64, total_bytes: u64, state: &TransferStateDto) -> f32 {
+    if matches!(
+        state,
+        TransferStateDto::Completed | TransferStateDto::Verified
+    ) {
+        return 1.0;
+    }
+    if total_bytes == 0 {
+        return 0.0;
+    }
+    ((bytes_done as f64 / total_bytes as f64).clamp(0.0, 0.99)) as f32
 }
 
 /// Q05: Automatically select the peer when EXACTLY ONE eligible trusted connected peer exists.
@@ -409,5 +463,13 @@ mod tests {
             .len(),
             0
         );
+    }
+
+    #[test]
+    fn progress_never_reaches_full_before_completed() {
+        assert!(progress_fraction(100, 100, &TransferStateDto::Transferring) < 1.0);
+        assert!(progress_fraction(100, 100, &TransferStateDto::Verifying) < 1.0);
+        assert_eq!(progress_fraction(100, 100, &TransferStateDto::Completed), 1.0);
+        assert_eq!(progress_fraction(0, 0, &TransferStateDto::Queued), 0.0);
     }
 }

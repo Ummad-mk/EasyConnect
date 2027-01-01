@@ -107,6 +107,9 @@ pub struct UiSettings {
     pub receive_dir: String,
     #[serde(default = "default_true")]
     pub completion_sound: bool,
+    /// Q18: Pinned/favorite device IDs sorted to the front of Send and Devices views.
+    #[serde(default)]
+    pub favorite_peers: Vec<String>,
     #[serde(default)]
     pub theme: ThemeContract,
 }
@@ -147,6 +150,7 @@ impl Default for UiSettings {
             visibility_mode: VisibilityMode::default(),
             receive_dir: default_receive_dir(),
             completion_sound: true,
+            favorite_peers: Vec::new(),
             theme: ThemeContract::default(),
         }
     }

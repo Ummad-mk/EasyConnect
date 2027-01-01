@@ -120,6 +120,10 @@ pub fn set_visibility(visibility: Visibility) -> Result<IpcResponse, String> {
     request(&IpcRequest::SetVisibility { visibility })
 }
 
+pub fn cancel_transfer(transfer_id: String) -> Result<IpcResponse, String> {
+    request(&IpcRequest::CancelTransfer { transfer_id })
+}
+
 /// Spawn sibling `easyconnect-agent.exe listen` detached when the user clicks Start Agent.
 pub fn spawn_agent_listener() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;

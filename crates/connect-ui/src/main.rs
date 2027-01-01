@@ -22,9 +22,9 @@ use gpui_kit::*;
 
 use crate::icons::app_logo_image;
 use crate::model::{
-    ActiveTransferRow, ActivityDirectionFilter, ActivityTimeFilter, AgentSnapshot, NavTab,
-    SelectedSummary, TransferTracker, filter_history, format_bytes, os_label,
-    single_eligible_peer, state_label,
+    ActiveTransferRow, ActivityDirectionFilter, ActivityStatusFilter, ActivityTimeFilter,
+    AgentSnapshot, NavTab, SelectedSummary, TransferTracker, filter_history_full, format_bytes,
+    os_label, progress_fraction, single_eligible_peer, state_label,
 };
 use crate::settings::{PerformanceProfile, StartupMode, UiSettings, VisibilityMode};
 use crate::theme_bridge::{to_hsla, window_background};
@@ -66,6 +66,7 @@ struct EasyConnectView {
     tracker: TransferTracker,
     activity_dir: ActivityDirectionFilter,
     activity_time: ActivityTimeFilter,
+    activity_status: ActivityStatusFilter,
     starting_agent: bool,
     explorer_enabled: bool,
     show_more_themes: bool,
@@ -106,6 +107,7 @@ impl EasyConnectView {
             tracker: TransferTracker::default(),
             activity_dir: ActivityDirectionFilter::All,
             activity_time: ActivityTimeFilter::Last7Days,
+            activity_status: ActivityStatusFilter::All,
             starting_agent: false,
             explorer_enabled: explorer::is_registered(),
             show_more_themes: false,
@@ -882,8 +884,13 @@ impl EasyConnectView {
                     ),
             );
         } else {
-            for (idx, peer) in self.snapshot.peers.iter().enumerate() {
+            let mut sorted_peers = self.snapshot.peers.clone();
+            let favs = &self.ui_settings.favorite_peers;
+            sorted_peers.sort_by_key(|p| !favs.contains(&p.id.to_string()));
+            for (idx, peer) in sorted_peers.iter().enumerate() {
                 let id_str = peer.id.to_string();
+                let id_drop = id_str.clone();
+                let is_fav = favs.contains(&id_str);
                 let selected = self.selected_peer.as_deref() == Some(id_str.as_str());
                 let state_text = if !peer.trusted {
                     "Revoked"
@@ -911,6 +918,15 @@ impl EasyConnectView {
                         }))
                         .cursor_pointer()
                         .hover(|s| s.bg(to_hsla(p.tile_hover)))
+                        // Q05: Dropping files straight onto a device card selects it & stages files.
+                        .on_drop(cx.listener(move |v, paths: &ExternalPaths, _, cx| {
+                            let dropped: Vec<PathBuf> = paths.paths().to_vec();
+                            if !dropped.is_empty() {
+                                v.selected_peer = Some(id_drop.clone());
+                                v.selected_files = SelectedSummary::from_paths(dropped);
+                                v.trigger_send(cx);
+                            }
+                        }))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.selected_peer = Some(id_str.clone());
                             cx.notify();
@@ -934,7 +950,11 @@ impl EasyConnectView {
                                         .text_size(px(13.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(to_hsla(p.text))
-                                        .child(peer.name.clone()),
+                                        .child(if is_fav {
+                                            format!("★ {}", peer.name)
+                                        } else {
+                                            peer.name.clone()
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1046,12 +1066,27 @@ impl EasyConnectView {
     fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let radius = px(self.ui_settings.theme.corner_radius);
-        let filtered = filter_history(
+        let filtered = filter_history_full(
             &self.snapshot.history,
             now_unix(),
             self.activity_dir,
             self.activity_time,
+            self.activity_status,
         );
+
+        let mut status_pills = div().flex().gap(px(6.));
+        for (idx, &st) in ActivityStatusFilter::ALL.iter().enumerate() {
+            let active = self.activity_status == st;
+            status_pills = status_pills.child(self.chip_btn(
+                ("act-st", idx),
+                st.label(),
+                active,
+                cx.listener(move |v, _, _, cx| {
+                    v.activity_status = st;
+                    cx.notify();
+                }),
+            ));
+        }
 
         let mut dir_pills = div().flex().gap(px(6.));
         for (idx, &d) in ActivityDirectionFilter::ALL.iter().enumerate() {
@@ -1195,9 +1230,18 @@ impl EasyConnectView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .child(dir_pills)
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(dir_pills)
+                            .child(status_pills),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1215,7 +1259,7 @@ impl EasyConnectView {
             .child(list)
     }
 
-    fn render_active_transfers(&self) -> impl IntoElement {
+    fn render_active_transfers(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let radius = px(self.ui_settings.theme.corner_radius);
         let rows = self.tracker.active();
@@ -1233,12 +1277,15 @@ impl EasyConnectView {
                     .child("No active transfers right now."),
             );
         } else {
-            for row in &rows {
+            for (idx, row) in rows.iter().enumerate() {
+                let frac = progress_fraction(row.bytes_done, row.total_bytes, &row.state);
+                let can_cancel = !crate::model::is_terminal(&row.state);
+                let cancel_id = row.transfer_id.clone();
                 col = col.child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
+                        .flex_col()
+                        .gap(px(8.))
                         .p(px(14.))
                         .rounded(radius)
                         .bg(to_hsla(p.card_bg))
@@ -1247,35 +1294,86 @@ impl EasyConnectView {
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.))
+                                .items_center()
+                                .justify_between()
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(to_hsla(p.text))
-                                        .child(format!(
-                                            "To {} · {} item(s)",
-                                            row.peer_name, row.item_count
-                                        )),
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(to_hsla(p.text))
+                                                .child(format!(
+                                                    "To {} · {} item(s)",
+                                                    row.peer_name, row.item_count
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(to_hsla(p.text_secondary))
+                                                .child(format!(
+                                                    "{} / {}",
+                                                    format_bytes(row.bytes_done),
+                                                    format_bytes(row.total_bytes)
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(11.))
-                                        .text_color(to_hsla(p.text_secondary))
-                                        .child(format!(
-                                            "{} / {}",
-                                            format_bytes(row.bytes_done),
-                                            format_bytes(row.total_bytes)
-                                        )),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(to_hsla(p.accent))
+                                                .child(state_label(&row.state)),
+                                        )
+                                        .when(can_cancel, |d| {
+                                            d.child(self.chip_btn(
+                                                ("cancel-tx", idx),
+                                                "Cancel",
+                                                false,
+                                                cx.listener(move |v, _, _, cx| {
+                                                    let id = cancel_id.clone();
+                                                    let t = cx.background_executor().spawn(
+                                                        async move {
+                                                            ipc_client::cancel_transfer(id)
+                                                        },
+                                                    );
+                                                    cx.spawn(async move |this, cx| {
+                                                        let _ = t.await;
+                                                        let _ = this.update(cx, |v, cx| {
+                                                            v.refresh_agent(cx)
+                                                        });
+                                                    })
+                                                    .detach();
+                                                    v.status_note = Some("Cancel requested.".into());
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        }),
                                 ),
                         )
+                        // Honest determinate progress bar (never shows 100% until Completed).
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(p.accent))
-                                .child(state_label(&row.state)),
+                                .w_full()
+                                .h(px(5.))
+                                .rounded_full()
+                                .bg(to_hsla(p.tile_bg))
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(frac))
+                                        .rounded_full()
+                                        .bg(to_hsla(p.accent)),
+                                ),
                         ),
                 );
             }
@@ -1413,6 +1511,8 @@ impl EasyConnectView {
         }
 
         for (idx, peer) in self.snapshot.peers.iter().enumerate() {
+            let id_fav = peer.id.to_string();
+            let is_fav = self.ui_settings.favorite_peers.contains(&id_fav);
             let id_allow = peer.id.to_string();
             let id_prompt = peer.id.to_string();
             let id_revoke = peer.id.to_string();
@@ -1460,6 +1560,25 @@ impl EasyConnectView {
                         div()
                             .flex()
                             .gap(px(6.))
+                            .child(self.chip_btn(
+                                ("fav", idx),
+                                if is_fav { "★ Pinned" } else { "Pin" },
+                                is_fav,
+                                cx.listener(move |v, _, _, cx| {
+                                    if let Some(pos) = v
+                                        .ui_settings
+                                        .favorite_peers
+                                        .iter()
+                                        .position(|x| x == &id_fav)
+                                    {
+                                        v.ui_settings.favorite_peers.remove(pos);
+                                    } else {
+                                        v.ui_settings.favorite_peers.push(id_fav.clone());
+                                    }
+                                    v.save_settings();
+                                    cx.notify();
+                                }),
+                            ))
                             .child(self.chip_btn(
                                 ("allow", idx),
                                 "Auto-accept",
@@ -2001,7 +2120,7 @@ impl Render for EasyConnectView {
         let body: AnyElement = match self.tab {
             NavTab::Send => self.render_send(cx).into_any_element(),
             NavTab::Activity => self.render_activity(cx).into_any_element(),
-            NavTab::ActiveTransfers => self.render_active_transfers().into_any_element(),
+            NavTab::ActiveTransfers => self.render_active_transfers(cx).into_any_element(),
             NavTab::Devices => self.render_devices(cx).into_any_element(),
             NavTab::Settings => self.render_settings(cx).into_any_element(),
         };
@@ -2020,6 +2139,13 @@ impl Render for EasyConnectView {
             .flex_col()
             .bg(to_hsla(p.window_bg))
             .text_color(to_hsla(p.text))
+            .on_key_down(cx.listener(|v, ev: &KeyDownEvent, _, cx| {
+                // Escape closes expanded options safely without ever declining an active transfer.
+                if ev.keystroke.key == "escape" && v.show_more_themes {
+                    v.show_more_themes = false;
+                    cx.notify();
+                }
+            }))
             .child(
                 TitleBar::new().child(
                     div()
