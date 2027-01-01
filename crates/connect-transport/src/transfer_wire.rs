@@ -1,5 +1,8 @@
-//! Streaming EasyDrop file transfer over QUIC unidirectional streams with resume and BLAKE3 verification.
+//! Streaming EasyDrop file transfer over QUIC unidirectional streams with pipelined
+//! disk I/O, single-pass BLAKE3 verification, bounded parallel streams, resume, and staging cleanup.
 
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,7 +16,13 @@ use connect_transfer::{
     finalize_verified_file, staging_path_for, unique_destination_path, validate_manifest,
     validate_relative_path,
 };
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::sync::mpsc;
+
+/// Bounded number of files streamed simultaneously in a multi-file batch (e.g. photo bursts).
+pub const MAX_PARALLEL_STREAMS: usize = 4;
+
+/// Bounded queue depth between blocking disk I/O and async QUIC streams (4 × 512 KiB = 2 MiB/stream).
+const PIPE_DEPTH: usize = 4;
 
 /// Privacy-safe stage timing metrics for an outgoing EasyDrop transfer (no names or paths).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -24,6 +33,13 @@ pub struct TransferTimings {
     pub first_byte_ms: Option<u128>,
     pub last_byte_ms: u128,
     pub total_ms: u128,
+}
+
+/// Source handle for a regular file: either a local filesystem path or an already-open `File`
+/// (used for zero-copy Android SAF `ContentResolver` file descriptors).
+pub enum TransferSource {
+    Path(PathBuf),
+    OpenFile(File),
 }
 
 /// Send validated source items over an authenticated QUIC connection.
@@ -37,16 +53,26 @@ pub async fn send_transfer(
     Ok(())
 }
 
-/// Send validated source items with single-pass streaming BLAKE3 hashing and stage timings.
-///
-/// For fresh files (`offset == 0`), bytes are hashed directly as they stream onto the QUIC
-/// stream (no second disk read). When resuming (`offset > 0`), only the existing prefix is
-/// hashed first before continuing the single-pass stream hash to EOF.
+/// Send validated source items with pipelined disk I/O, single-pass BLAKE3 hashing, and timings.
 pub async fn send_transfer_timed(
     conn: &quinn::Connection,
     transfer_id: &str,
     items: &[TransferItem],
     sources: &[Option<PathBuf>],
+) -> Result<TransferTimings> {
+    let wrapped: Vec<Option<TransferSource>> = sources
+        .iter()
+        .map(|o| o.clone().map(TransferSource::Path))
+        .collect();
+    send_sources_timed(conn, transfer_id, items, wrapped).await
+}
+
+/// Send validated items directly from open [`TransferSource`] handles (zero-copy for Android SAF FDs).
+pub async fn send_sources_timed(
+    conn: &quinn::Connection,
+    transfer_id: &str,
+    items: &[TransferItem],
+    sources: Vec<Option<TransferSource>>,
 ) -> Result<TransferTimings> {
     let start = Instant::now();
     let total_bytes = validate_manifest(items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)?;
@@ -79,76 +105,56 @@ pub async fn send_transfer_timed(
     };
     let offer_ms = start.elapsed().as_millis();
 
-    let mut hashes = Vec::with_capacity(items.len());
+    let mut hashes = vec![String::new(); items.len()];
     let mut bytes_sent = 0u64;
     let mut resumed_bytes = 0u64;
     let mut first_byte_ms: Option<u128> = None;
 
-    for (idx, item) in items.iter().enumerate() {
+    // Collect regular file tasks and run up to MAX_PARALLEL_STREAMS concurrently.
+    let mut pending: Vec<(usize, u64, u64, TransferSource)> = Vec::new();
+    for (idx, (item, src_opt)) in items.iter().zip(sources).enumerate() {
         if item.dir {
-            hashes.push(String::new());
             continue;
         }
-        let src_path = sources
+        let src = src_opt
+            .ok_or_else(|| ConnectError::Protocol("missing source handle for file item".into()))?;
+        let offset = accept
+            .resume_offsets
             .get(idx)
-            .and_then(|o| o.as_ref())
-            .ok_or_else(|| ConnectError::Protocol("missing source path for file item".into()))?;
-        let resume_offset = accept.resume_offsets.get(idx).copied().unwrap_or(0);
-        let offset = resume_offset.min(item.size);
+            .copied()
+            .unwrap_or(0)
+            .min(item.size);
         resumed_bytes = resumed_bytes.saturating_add(offset);
+        pending.push((idx, item.size, offset, src));
+    }
 
-        let mut stream = conn
-            .open_uni()
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_STREAMS));
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, _size, offset, src) in pending {
+        let permit = sem
+            .clone()
+            .acquire_owned()
             .await
-            .map_err(|e| ConnectError::Transport(format!("open file stream: {e}")))?;
-        let hdr = FileHeader {
-            transfer_id: transfer_id.to_string(),
-            item_index: idx as u32,
-            offset,
-        };
-        write_frame(&mut stream, &hdr, MAX_CONTROL_FRAME).await?;
+            .map_err(|_| ConnectError::Cancelled)?;
+        let conn_c = conn.clone();
+        let tx_id = transfer_id.to_string();
+        join_set.spawn(async move {
+            let _permit = permit;
+            let res = stream_one_file(&conn_c, &tx_id, idx as u32, offset, src, start).await;
+            (idx, res)
+        });
+    }
 
-        let mut file = tokio::fs::File::open(src_path).await?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buf = vec![0u8; CHUNK_SIZE];
-
-        // On resume, fold the already-present prefix into the BLAKE3 digest in one sequential pass.
-        if offset > 0 {
-            let mut remaining = offset;
-            while remaining > 0 {
-                let to_read = (remaining as usize).min(buf.len());
-                let n = file.read(&mut buf[..to_read]).await?;
-                if n == 0 {
-                    return Err(ConnectError::Protocol(
-                        "source file truncated during resume".into(),
-                    ));
-                }
-                hasher.update(&buf[..n]);
-                remaining -= n as u64;
-            }
+    while let Some(joined) = join_set.join_next().await {
+        let (idx, res) =
+            joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
+        let (hash, sent, item_first_ms) = res?;
+        hashes[idx] = hash;
+        bytes_sent = bytes_sent.saturating_add(sent);
+        if let Some(ms) = item_first_ms {
+            first_byte_ms = Some(first_byte_ms.map_or(ms, |prev| prev.min(ms)));
         }
-
-        // Single-pass stream + hash from `offset` to EOF.
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            stream
-                .write_all(&buf[..n])
-                .await
-                .map_err(|e| ConnectError::Transport(format!("stream write: {e}")))?;
-            if first_byte_ms.is_none() {
-                first_byte_ms = Some(start.elapsed().as_millis());
-            }
-            bytes_sent = bytes_sent.saturating_add(n as u64);
-        }
-        stream
-            .finish()
-            .map_err(|e| ConnectError::Transport(format!("stream finish: {e}")))?;
-
-        hashes.push(hasher.finalize().to_hex().to_string());
     }
     let last_byte_ms = start.elapsed().as_millis();
 
@@ -189,6 +195,92 @@ pub async fn send_transfer_timed(
             "unexpected transfer outcome: {other:?}"
         ))),
     }
+}
+
+/// Pipelined single-file sender: a blocking thread reads & hashes chunks into a bounded
+/// channel while the async task writes the previous chunk onto the QUIC stream concurrently.
+async fn stream_one_file(
+    conn: &quinn::Connection,
+    transfer_id: &str,
+    item_index: u32,
+    offset: u64,
+    src: TransferSource,
+    start: Instant,
+) -> Result<(String, u64, Option<u128>)> {
+    let mut stream = conn
+        .open_uni()
+        .await
+        .map_err(|e| ConnectError::Transport(format!("open file stream: {e}")))?;
+    let hdr = FileHeader {
+        transfer_id: transfer_id.to_string(),
+        item_index,
+        offset,
+    };
+    write_frame(&mut stream, &hdr, MAX_CONTROL_FRAME).await?;
+
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
+    let reader_handle = tokio::task::spawn_blocking(move || -> Result<String> {
+        let mut file = match src {
+            TransferSource::Path(p) => File::open(p)?,
+            TransferSource::OpenFile(mut f) => {
+                let _ = f.seek(SeekFrom::Start(0));
+                f
+            }
+        };
+        let mut hasher = blake3::Hasher::new();
+
+        // On resume, fold already-received prefix into the hash without sending it.
+        if offset > 0 {
+            let mut prefix_buf = vec![0u8; CHUNK_SIZE];
+            let mut remaining = offset;
+            while remaining > 0 {
+                let to_read = (remaining as usize).min(prefix_buf.len());
+                let n = file.read(&mut prefix_buf[..to_read])?;
+                if n == 0 {
+                    return Err(ConnectError::Protocol(
+                        "source file truncated during resume".into(),
+                    ));
+                }
+                hasher.update(&prefix_buf[..n]);
+                remaining -= n as u64;
+            }
+        }
+
+        loop {
+            let mut chunk = vec![0u8; CHUNK_SIZE];
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            chunk.truncate(n);
+            hasher.update(&chunk);
+            if tx.blocking_send(chunk).is_err() {
+                break;
+            }
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    });
+
+    let mut sent = 0u64;
+    let mut first_byte_ms: Option<u128> = None;
+    while let Some(chunk) = rx.recv().await {
+        stream
+            .write_all(&chunk)
+            .await
+            .map_err(|e| ConnectError::Transport(format!("stream write: {e}")))?;
+        if first_byte_ms.is_none() {
+            first_byte_ms = Some(start.elapsed().as_millis());
+        }
+        sent = sent.saturating_add(chunk.len() as u64);
+    }
+    stream
+        .finish()
+        .map_err(|e| ConnectError::Transport(format!("stream finish: {e}")))?;
+
+    let hash = reader_handle
+        .await
+        .map_err(|e| ConnectError::Transport(format!("reader task join: {e}")))??;
+    Ok((hash, sent, first_byte_ms))
 }
 
 /// Receive a transfer offer, validate paths & quota, support `.ecpart` resume, verify BLAKE3, and finalize.
@@ -308,7 +400,10 @@ where
     )
     .await?;
 
-    // Accept each unidirectional file stream.
+    // Accept up to MAX_PARALLEL_STREAMS file streams concurrently, each with pipelined disk writes.
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_PARALLEL_STREAMS));
+    let mut join_set = tokio::task::JoinSet::new();
+
     for _ in 0..expected_files {
         let mut recv = conn
             .accept_uni()
@@ -329,42 +424,22 @@ where
         }
         let rel = validate_relative_path(&item.path)?;
         let stage = staging_path_for(dest_root, &offer.transfer_id, &rel);
-        if let Some(parent) = stage.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        let mut file = tokio::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&stage)
-            .await?;
-        if hdr.offset > 0 {
-            file.seek(std::io::SeekFrom::Start(hdr.offset)).await?;
-        } else {
-            file.set_len(0).await?;
-        }
+        let expected_size = item.size;
+        let offset = hdr.offset;
+        let permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ConnectError::Cancelled)?;
 
-        let mut received = hdr.offset;
-        let mut buf = vec![0u8; CHUNK_SIZE];
-        loop {
-            let n = recv
-                .read(&mut buf)
-                .await
-                .map_err(|e| ConnectError::Transport(format!("stream read: {e}")))?
-                .unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            received = received.saturating_add(n as u64);
-            if received > item.size {
-                let _ = tokio::fs::remove_file(&stage).await;
-                return Err(ConnectError::QuotaExceeded(
-                    "file exceeded offered size".into(),
-                ));
-            }
-            file.write_all(&buf[..n]).await?;
-        }
-        file.flush().await?;
+        join_set.spawn(async move {
+            let _permit = permit;
+            receive_one_file(recv, stage, offset, expected_size).await
+        });
+    }
+
+    while let Some(joined) = join_set.join_next().await {
+        joined.map_err(|e| ConnectError::Transport(format!("receive worker panic: {e}")))??;
     }
 
     let done = match read_frame::<_, Message>(&mut ctrl_recv, MAX_FRAME).await? {
@@ -429,6 +504,74 @@ where
     let _ = ctrl_send.finish();
 
     Ok((offer.transfer_id, total_bytes, offer.items.len()))
+}
+
+/// Pipelined single-file receiver: drains `quinn::RecvStream` into a bounded channel while a
+/// blocking writer flushes previous chunks to disk concurrently.
+async fn receive_one_file(
+    mut recv: quinn::RecvStream,
+    stage: PathBuf,
+    offset: u64,
+    expected_size: u64,
+) -> Result<()> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPE_DEPTH);
+    let stage_c = stage.clone();
+    let writer_handle = tokio::task::spawn_blocking(move || -> Result<()> {
+        if let Some(parent) = stage_c.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&stage_c)?;
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        } else {
+            file.set_len(0)?;
+        }
+        while let Some(chunk) = rx.blocking_recv() {
+            file.write_all(&chunk)?;
+        }
+        file.flush()?;
+        Ok(())
+    });
+
+    let mut received = offset;
+    loop {
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match recv
+                .read(&mut buf[filled..])
+                .await
+                .map_err(|e| ConnectError::Transport(format!("stream read: {e}")))?
+            {
+                Some(0) | None => break,
+                Some(n) => filled += n,
+            }
+        }
+        if filled == 0 {
+            break;
+        }
+        buf.truncate(filled);
+        received = received.saturating_add(filled as u64);
+        if received > expected_size {
+            drop(tx);
+            let _ = writer_handle.await;
+            let _ = std::fs::remove_file(&stage);
+            return Err(ConnectError::QuotaExceeded(
+                "file exceeded offered size".into(),
+            ));
+        }
+        if tx.send(buf).await.is_err() {
+            break;
+        }
+    }
+    drop(tx);
+    writer_handle
+        .await
+        .map_err(|e| ConnectError::Transport(format!("writer task join: {e}")))?
 }
 
 fn now_unix() -> i64 {

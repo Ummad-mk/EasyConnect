@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 
 use connect_core::{ConnectError, Result};
 
-/// Streaming transfer chunk size (1 MiB) to minimize async fs scheduling overhead
-/// while staying well inside the bounded transfer memory budget.
-pub const CHUNK_SIZE: usize = 1 << 20;
+/// Streaming transfer chunk size (512 KiB) — optimal balance between syscall efficiency
+/// and pipelined double-buffer latency on both desktop and mobile flash storage.
+pub const CHUNK_SIZE: usize = 512 << 10;
 
 /// Suffix for partial staging files.
 pub const STAGING_SUFFIX: &str = ".ecpart";
