@@ -22,9 +22,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -64,6 +69,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Notifications.ensureChannels(this)
         captureShareIntent(intent)
 
         val stateDir = File(filesDir, "easyconnect").apply { mkdirs() }.absolutePath
@@ -71,9 +77,29 @@ class MainActivity : ComponentActivity() {
             .apply { mkdirs() }
             .absolutePath
 
+        val easyConnectDark = darkColorScheme(
+            primary = Color(0xFF008F95),
+            onPrimary = Color(0xFFFFFFFF),
+            secondary = Color(0xFF64E2CF),
+            background = Color(0xFF0D1B22),
+            onBackground = Color(0xFFE6F0F2),
+            surface = Color(0xFF15343C),
+            onSurface = Color(0xFFE6F0F2),
+            surfaceVariant = Color(0xFF112830),
+            onSurfaceVariant = Color(0xFFB4CBD0),
+        )
+        val easyConnectLight = lightColorScheme(
+            primary = Color(0xFF008F95),
+            onPrimary = Color(0xFFFFFFFF),
+            secondary = Color(0xFF0B6F74),
+            background = Color(0xFFF3F8F9),
+            surface = Color(0xFFFFFFFF),
+            onSurface = Color(0xFF0D1B22),
+        )
+
         setContent {
             val dark = isSystemInDarkTheme()
-            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+            MaterialTheme(colorScheme = if (dark) easyConnectDark else easyConnectLight) {
                 EasyConnectScreen(
                     stateDir = stateDir,
                     inboxDir = inboxDir,
@@ -187,13 +213,14 @@ private fun EasyConnectScreen(
             val raw = NativeBridge.nativePendingOffer()
             offerPrompt = if (raw.isNotBlank()) {
                 runCatching { JSONObject(raw) }.getOrNull()?.let {
-                    Triple(
-                        it.optString("peer_name"),
-                        it.optInt("item_count"),
-                        it.optLong("total_bytes"),
-                    )
+                    val peerName = it.optString("peer_name")
+                    val cnt = it.optInt("item_count")
+                    val totalBytes = it.optLong("total_bytes")
+                    Notifications.notifyIncoming(context, peerName, cnt, totalBytes)
+                    Triple(peerName, cnt, totalBytes)
                 }
             } else {
+                Notifications.cancelIncoming(context)
                 null
             }
             kotlinx.coroutines.delay(500)
@@ -266,7 +293,12 @@ private fun EasyConnectScreen(
                     if (firstMs >= 0) append(" | first ${firstMs}ms")
                 }
                 context.mainExecutor.execute {
-                    statusText = if (res.optBoolean("ok")) "$msg$detail" else "Send failed: $msg"
+                    statusText = if (res.optBoolean("ok")) {
+                        Notifications.notifyComplete(context, msg)
+                        "$msg$detail"
+                    } else {
+                        "Send failed: $msg"
+                    }
                     onClearShared()
                 }
             } finally {
@@ -355,7 +387,68 @@ private fun EasyConnectScreen(
         )
     }
 
-    Scaffold { padding ->
+    val keystoreLabel = remember { KeystoreVault.statusLabel() }
+    var activeTab by remember { mutableIntStateOf(0) } // 0=Send, 1=Activity, 2=Active, 3=Devices, 4=Settings
+
+    Scaffold(
+        bottomBar = {
+            // Q13: Adaptive floating glass bottom navigation with raised central Send action.
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+                tonalElevation = 6.dp,
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    val tabs = listOf("Activity", "Active", "Send", "Devices", "Settings")
+                    tabs.forEachIndexed { idx, label ->
+                        val isCenter = idx == 2
+                        val selected = (activeTab == idx)
+                        if (isCenter) {
+                            Button(
+                                onClick = {
+                                    activeTab = idx
+                                    if (peers.isNotEmpty()) {
+                                        pendingTarget = peers.first()
+                                        filePicker.launch(arrayOf("*/*"))
+                                    }
+                                },
+                                shape = RoundedCornerShape(20.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            ) {
+                                Text(label, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { activeTab = idx },
+                                shape = RoundedCornerShape(16.dp),
+                            ) {
+                                Text(
+                                    label,
+                                    color = if (selected) {
+                                        MaterialTheme.colorScheme.secondary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    ) { padding ->
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -388,6 +481,11 @@ private fun EasyConnectScreen(
                         Text(
                             if (listenerPort > 0) "Listening on UDP $listenerPort" else "Listener stopped",
                             style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            "Keys: $keystoreLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
