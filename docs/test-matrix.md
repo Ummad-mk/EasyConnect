@@ -25,4 +25,6 @@
 | Android → Windows 2.4 GHz `12.85 MB` MP4 (Cubic, `256 KiB`) | Baseline | `3,059 ms`, first byte `14 ms`, `4.20 MB/s` |
 | Android → Windows 2.4 GHz `12.85 MB` MP4 (BBR rx, `256 KiB`) | Channel 6, `144.4 Mbps` PHY | `1,948 ms`, first byte `10 ms`, `6.60 MB/s` |
 | Android → Windows 5 GHz `12.85 MB` MP4 (BBR, `1 MiB`) | Ch 149, `866.7 Mbps` PHY | `646 ms`, first byte `12 ms`, `19.9 MB/s` |
+| Android → Windows 5 GHz `12.85 MB` MP4 (pipelined + zero-copy FD) | Ch 149, `866.7 Mbps` PHY | `705 ms`, first byte `26 ms`, `18.2 MB/s` |
+| Android → Windows 5 GHz `60.86 MB` (pipelined + zero-copy FD) | Ch 149, `866.7 Mbps` PHY | **`1,463 ms`, first byte `27 ms`, `41.6 MB/s` (`332.8 Mbps`)** |
 | Android → Windows `2,787 B` PNG (auto-receive) | 1 tap, 0 prompts | `67 ms`, first byte `21 ms` |
