@@ -388,7 +388,7 @@ private fun EasyConnectScreen(
     }
 
     val keystoreLabel = remember { KeystoreVault.statusLabel() }
-    var activeTab by remember { mutableIntStateOf(0) } // 0=Send, 1=Activity, 2=Active, 3=Devices, 4=Settings
+    var activeTab by remember { mutableIntStateOf(2) } // 0=Activity, 1=Active, 2=Send, 3=Devices, 4=Settings
 
     Scaffold(
         bottomBar = {
@@ -404,7 +404,7 @@ private fun EasyConnectScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                        .padding(horizontal = 6.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -415,10 +415,11 @@ private fun EasyConnectScreen(
                         if (isCenter) {
                             Button(
                                 onClick = {
-                                    activeTab = idx
-                                    if (peers.isNotEmpty()) {
+                                    if (activeTab == 2 && peers.isNotEmpty()) {
                                         pendingTarget = peers.first()
                                         filePicker.launch(arrayOf("*/*"))
+                                    } else {
+                                        activeTab = idx
                                     }
                                 },
                                 shape = RoundedCornerShape(20.dp),
@@ -469,7 +470,7 @@ private fun EasyConnectScreen(
                 )
             }
 
-            item {
+            if (activeTab == 1 || activeTab == 4) item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text(deviceName, fontWeight = FontWeight.SemiBold)
@@ -484,6 +485,11 @@ private fun EasyConnectScreen(
                         )
                         Text(
                             "Keys: $keystoreLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            "Local transfers · No account or cloud required",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -520,7 +526,7 @@ private fun EasyConnectScreen(
                 }
             }
 
-            if (sharedUris.isNotEmpty() || !sharedText.isNullOrBlank()) {
+            if (activeTab == 2 && (sharedUris.isNotEmpty() || !sharedText.isNullOrBlank())) {
                 item {
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.padding(14.dp)) {
@@ -549,16 +555,24 @@ private fun EasyConnectScreen(
                 }
             }
 
-            item {
+            if (activeTab == 0 || activeTab == 1 || activeTab == 2) item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text("Status", fontWeight = FontWeight.SemiBold)
+                        Text(if (activeTab == 0) "Recent Activity" else "Status", fontWeight = FontWeight.SemiBold)
                         Text(statusText, style = MaterialTheme.typography.bodySmall)
+                        if (activeTab == 0) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                "History is retained locally for 7 days.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
                 }
             }
 
-            item {
+            if (activeTab == 3) item {
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text("Pair with Windows PC", fontWeight = FontWeight.SemiBold)
@@ -600,7 +614,7 @@ private fun EasyConnectScreen(
                 }
             }
 
-            item {
+            if (activeTab == 2 || activeTab == 3) item {
                 Text(
                     "Paired Devices (${peers.size})",
                     style = MaterialTheme.typography.titleMedium,
@@ -608,7 +622,7 @@ private fun EasyConnectScreen(
                 )
             }
 
-            items(peers, key = { it.deviceId }) { peer ->
+            if (activeTab == 2 || activeTab == 3) items(peers, key = { it.deviceId }) { peer ->
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(14.dp)) {
                         Text("${peer.name} (${peer.os})", fontWeight = FontWeight.SemiBold)
