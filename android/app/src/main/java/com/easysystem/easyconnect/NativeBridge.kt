@@ -1,0 +1,26 @@
+package com.easysystem.easyconnect
+
+object NativeBridge {
+    init {
+        System.loadLibrary("connect_mobile")
+    }
+
+    external fun nativeInit(stateDir: String, deviceName: String): String
+    external fun nativeListPeers(stateDir: String): String
+    external fun nativePairJoin(stateDir: String, qrJson: String): String
+    external fun nativeSendFile(
+        stateDir: String,
+        targetAddr: String,
+        peerId: String,
+        filePath: String,
+    ): String
+    external fun nativeSendClipboard(
+        stateDir: String,
+        targetAddr: String,
+        peerId: String,
+        text: String,
+    ): String
+    external fun nativeRevokePeer(stateDir: String, deviceId: String): Boolean
+    external fun nativeStartListener(stateDir: String, inboxDir: String, port: Int): Int
+    external fun nativeStopListener()
+}

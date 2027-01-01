@@ -19,9 +19,10 @@ Active early implementation — **Phase 0–2 Rust foundation & Windows per-user
 | `connect-theme` | EasySystem theme tokens & backdrop specs ported from EasyShell (standalone, zero runtime dependency on EasyShell) |
 | `connect-ipc` | Per-user/session Windows named-pipe IPC with explicit SDDL ACLs and single-instance lock |
 | `connect-agent` | Standalone per-user Windows agent & CLI (`init`, `status`, `pair`, `listen`, `send`, `devices`, `revoke`, `themes`, `stop`) |
+| `connect-mobile` | Thin Rust JNI bridge (`cdylib`) exposing EasyConnect's shared core to Android (`arm64-v8a`) |
 | `connect-testkit` | Loopback multi-peer integration tests covering pairing, rejection, revocation, transfer, resume, and path safety |
 
-> **Note:** Android companion (`android/`), standalone `gpui-kit` GUI (`connect-ui`), and P2/P3 continuity features are planned next. This repository does **not** claim physical LAN/Android/sleep-wake verification until tested on target hardware.
+> **Android companion:** Located in `android/` (Kotlin + Jetpack Compose + Material 3, Share Sheet `ACTION_SEND`, SAF file picker, `WifiManager.MulticastLock`, mTLS 1.3 pairing & transfers). Build with `cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p connect-mobile --release` followed by `gradle assembleDebug` in `android/`. Physical Windows ↔ Android hardware verification is still pending.
 
 ## Architecture Highlights
 

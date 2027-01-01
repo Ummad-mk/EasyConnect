@@ -1,0 +1,452 @@
+package com.easysystem.easyconnect
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Bundle
+import android.provider.OpenableColumns
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.Executors
+
+data class PeerItem(
+    val deviceId: String,
+    val name: String,
+    val os: String,
+    val lastAddr: String?,
+)
+
+class MainActivity : ComponentActivity() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private var multicastLock: WifiManager.MulticastLock? = null
+    private var sharedUriState = mutableStateOf<Uri?>(null)
+    private var sharedTextState = mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        captureShareIntent(intent)
+
+        val stateDir = File(filesDir, "easyconnect").apply { mkdirs() }.absolutePath
+        val inboxDir = File(getExternalFilesDir(null) ?: filesDir, "Received")
+            .apply { mkdirs() }
+            .absolutePath
+
+        setContent {
+            val dark = isSystemInDarkTheme()
+            MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
+                EasyConnectScreen(
+                    stateDir = stateDir,
+                    inboxDir = inboxDir,
+                    worker = worker,
+                    sharedUri = sharedUriState.value,
+                    sharedText = sharedTextState.value,
+                    onClearShared = {
+                        sharedUriState.value = null
+                        sharedTextState.value = null
+                    },
+                    onMulticastNeeded = { enable -> setMulticastLock(enable) },
+                )
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        captureShareIntent(intent)
+    }
+
+    private fun captureShareIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_SEND) return
+        val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+        if (uri != null) {
+            sharedUriState.value = uri
+        } else {
+            sharedTextState.value = intent.getStringExtra(Intent.EXTRA_TEXT)
+        }
+    }
+
+    private fun setMulticastLock(enable: Boolean) {
+        if (enable) {
+            if (multicastLock == null) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                multicastLock = wm?.createMulticastLock("easyconnect-mdns")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            multicastLock?.takeIf { !it.isHeld }?.acquire()
+        } else {
+            multicastLock?.takeIf { it.isHeld }?.release()
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        NativeBridge.nativeStopListener()
+        setMulticastLock(false)
+        worker.shutdown()
+    }
+}
+
+@Composable
+private fun EasyConnectScreen(
+    stateDir: String,
+    inboxDir: String,
+    worker: java.util.concurrent.ExecutorService,
+    sharedUri: Uri?,
+    sharedText: String?,
+    onClearShared: () -> Unit,
+    onMulticastNeeded: (Boolean) -> Unit,
+) {
+    val context = LocalContext.current
+    var deviceId by remember { mutableStateOf("...") }
+    var deviceName by remember { mutableStateOf(Build.MODEL ?: "Android") }
+    var listenerPort by remember { mutableIntStateOf(0) }
+    var qrInput by remember { mutableStateOf("") }
+    var statusText by remember { mutableStateOf("Initializing local identity...") }
+    var peers by remember { mutableStateOf<List<PeerItem>>(emptyList()) }
+    var pendingTarget by remember { mutableStateOf<PeerItem?>(null) }
+    var clipDraft by remember { mutableStateOf("") }
+
+    fun refreshPeers() {
+        worker.execute {
+            val raw = NativeBridge.nativeListPeers(stateDir)
+            val parsed = parsePeers(raw)
+            context.mainExecutor.execute { peers = parsed }
+        }
+    }
+
+    fun sendUriToPeer(peer: PeerItem, uri: Uri) {
+        val addr = peer.lastAddr
+        if (addr.isNullOrBlank()) {
+            statusText = "No cached address for ${peer.name}. Re-pair or start listener."
+            return
+        }
+        statusText = "Preparing file for ${peer.name}..."
+        worker.execute {
+            val copied = copyUriToCache(context, uri)
+            if (copied == null) {
+                context.mainExecutor.execute { statusText = "Could not read selected file." }
+                return@execute
+            }
+            val res = JSONObject(
+                NativeBridge.nativeSendFile(stateDir, addr, peer.deviceId, copied.absolutePath)
+            )
+            copied.delete()
+            val msg = res.optString("message", "Done")
+            val firstMs = if (res.has("first_byte_ms") && !res.isNull("first_byte_ms")) {
+                " | first byte ${res.optLong("first_byte_ms")} ms"
+            } else {
+                ""
+            }
+            context.mainExecutor.execute {
+                statusText = if (res.optBoolean("ok")) "$msg$firstMs" else "Send failed: $msg"
+                onClearShared()
+            }
+        }
+    }
+
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val peer = pendingTarget
+        if (uri != null && peer != null) {
+            sendUriToPeer(peer, uri)
+        }
+    }
+
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        worker.execute {
+            val initJson = JSONObject(NativeBridge.nativeInit(stateDir, deviceName))
+            val id = initJson.optString("device_id", "unknown")
+            val ok = initJson.optBoolean("ok")
+            val peersList = parsePeers(NativeBridge.nativeListPeers(stateDir))
+            context.mainExecutor.execute {
+                deviceId = id
+                peers = peersList
+                statusText = if (ok) "Ready (mTLS 1.3 · zero backend)" else initJson.optString("error")
+            }
+        }
+    }
+
+    Scaffold { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            item {
+                Text(
+                    "EasyConnect",
+                    style = MaterialTheme.typography.headlineMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    "Your devices. Your data. Your control.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text(deviceName, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "ID: $deviceId",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Text(
+                            if (listenerPort > 0) "Listening on UDP $listenerPort" else "Listener stopped",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                if (listenerPort == 0) {
+                                    onMulticastNeeded(true)
+                                    worker.execute {
+                                        val bound = NativeBridge.nativeStartListener(stateDir, inboxDir, 0)
+                                        context.mainExecutor.execute {
+                                            listenerPort = if (bound > 0) bound else 0
+                                            statusText = if (bound > 0) {
+                                                "Receiver active on port $bound"
+                                            } else {
+                                                "Failed to start listener"
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    NativeBridge.nativeStopListener()
+                                    onMulticastNeeded(false)
+                                    listenerPort = 0
+                                    statusText = "Listener stopped"
+                                }
+                            }) {
+                                Text(if (listenerPort == 0) "Start Receiver" else "Stop Receiver")
+                            }
+                            OutlinedButton(onClick = { refreshPeers() }) {
+                                Text("Refresh")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (sharedUri != null || !sharedText.isNullOrBlank()) {
+                item {
+                    Card(modifier = Modifier.fillMaxWidth()) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            Text("Shared item ready to send", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                sharedUri?.lastPathSegment ?: sharedText.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            Text(
+                                "Tap a paired device below to send.",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("Status", fontWeight = FontWeight.SemiBold)
+                        Text(statusText, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
+            item {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("Pair with Windows PC", fontWeight = FontWeight.SemiBold)
+                        Spacer(Modifier.height(6.dp))
+                        OutlinedTextField(
+                            value = qrInput,
+                            onValueChange = { qrInput = it },
+                            label = { Text("Paste QR invite JSON") },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 3,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            enabled = qrInput.trim().startsWith("{"),
+                            onClick = {
+                                val payload = qrInput.trim()
+                                statusText = "Pairing over mTLS 1.3..."
+                                worker.execute {
+                                    val res = JSONObject(NativeBridge.nativePairJoin(stateDir, payload))
+                                    val refreshed = parsePeers(NativeBridge.nativeListPeers(stateDir))
+                                    context.mainExecutor.execute {
+                                        peers = refreshed
+                                        val code = res.optString("code")
+                                        statusText = if (res.optBoolean("ok")) {
+                                            "${res.optString("message")} · Code: $code"
+                                        } else {
+                                            "Pair failed: ${res.optString("message")}"
+                                        }
+                                        if (res.optBoolean("ok")) qrInput = ""
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("Pair Device")
+                        }
+                    }
+                }
+            }
+
+            item {
+                Text(
+                    "Paired Devices (${peers.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            items(peers, key = { it.deviceId }) { peer ->
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Text("${peer.name} (${peer.os})", fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${peer.deviceId} · ${peer.lastAddr ?: "no cached addr"}",
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = {
+                                if (sharedUri != null) {
+                                    sendUriToPeer(peer, sharedUri)
+                                } else {
+                                    pendingTarget = peer
+                                    filePicker.launch(arrayOf("*/*"))
+                                }
+                            }) {
+                                Text("Send File")
+                            }
+                            OutlinedButton(onClick = {
+                                val addr = peer.lastAddr
+                                val text = sharedText ?: clipDraft.ifBlank { "Hello from Android!" }
+                                if (addr.isNullOrBlank()) {
+                                    statusText = "No cached address for ${peer.name}"
+                                } else {
+                                    worker.execute {
+                                        val res = JSONObject(
+                                            NativeBridge.nativeSendClipboard(
+                                                stateDir,
+                                                addr,
+                                                peer.deviceId,
+                                                text,
+                                            )
+                                        )
+                                        context.mainExecutor.execute {
+                                            statusText = res.optString("message")
+                                            if (sharedText != null) onClearShared()
+                                        }
+                                    }
+                                }
+                            }) {
+                                Text("Send Clip")
+                            }
+                            OutlinedButton(onClick = {
+                                worker.execute {
+                                    NativeBridge.nativeRevokePeer(stateDir, peer.deviceId)
+                                    val refreshed = parsePeers(NativeBridge.nativeListPeers(stateDir))
+                                    context.mainExecutor.execute {
+                                        peers = refreshed
+                                        statusText = "Revoked ${peer.name}"
+                                    }
+                                }
+                            }) {
+                                Text("Revoke")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun parsePeers(json: String): List<PeerItem> = runCatching {
+    val arr = JSONArray(json)
+    buildList {
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            add(
+                PeerItem(
+                    deviceId = o.getString("device_id"),
+                    name = o.getString("name"),
+                    os = o.optString("os", "unknown"),
+                    lastAddr = if (o.isNull("last_addr")) null else o.optString("last_addr"),
+                )
+            )
+        }
+    }
+}.getOrDefault(emptyList())
+
+private fun copyUriToCache(context: Context, uri: Uri): File? = runCatching {
+    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+        ?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+        ?.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        ?.ifBlank { null }
+        ?: "shared_file"
+    val outFile = File(context.cacheDir, name)
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+    } ?: return null
+    outFile
+}.getOrNull()
