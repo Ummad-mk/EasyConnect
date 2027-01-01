@@ -31,4 +31,17 @@
 | Android → Windows 5 GHz `169.00 MB` (`20270101_201407 (2).mp4`, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`63.9 MB/s` (`~511.2 Mbps`, `78.6%` of RX PHY)** — **+30.4% (1.30×)** vs `v0.1.0-41mbps` (`169,001,959 B` on disk) |
 | Android → Windows 5 GHz `260.79 MB` (`My_movie_48 (2).mp4`, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`67 MB/s` (`~536 Mbps`, `82.5%` of RX PHY)** (`260,793,827 B` on disk) |
 | Android → Windows 5 GHz batch (`ACTION_SEND_MULTIPLE` / repeated large sends, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`60–65 MB/s` (`~480–520 Mbps`, `74–80%` of RX PHY)** sustained (`0` leftover `.ecpart` files) |
+| Android → Windows 5 GHz `260.79 MB` (`My_movie_48 (4).mp4`, `v0.2.0-67mbps`) | Phone hotspot (still `802.11ac`, RX/TX `866.7 Mbps` PHY, `93%` signal — SoftAP stayed on Wi-Fi 5) | **`70 MB/s` (`~560 Mbps`, `64.6%` of RX PHY)** (`260,793,827 B` on disk, owner-reported) |
 | Android → Windows `2,787 B` PNG (auto-receive) | 1 tap, 0 prompts | `67 ms`, first byte `21 ms` |
+
+## Loopback Transport Benchmarks (`exp/speed-120mbps`, Release, Windows)
+
+| Case | Default OS UDP Buffer | `4 MiB` UDP Buffer (`socket2`) | Note |
+| --- | --- | --- | --- |
+| In-mem QUIC `BBR 4s 512KiB` (256 MB) | `225.2 MB/s` (`lost=162`) | `219.9 MB/s` (`lost=0`) | Zero loss |
+| In-mem QUIC `BBR 8s 512KiB` (256 MB) | `188.4 MB/s` (`lost=32,583`) | `209.0 MB/s` (`lost=0`) | `32,583 → 0` drops |
+| In-mem QUIC `CUBIC 1s 512KiB` (256 MB) | `231.7 MB/s` (`lost=2,217`) | **`251.7 MB/s` (`lost=0`)** | Fast w/o RF loss |
+| In-mem QUIC `CUBIC 4s 512KiB` (256 MB) | `88.2 MB/s` (`lost=1,037`) | **`240.6 MB/s` (`lost=0`)** | **2.73×**, zero loss |
+| End-to-end `250 MB` single video (BBR) | — | **`210.1 MB/s` (`1,190 ms`, `td 93 ms`, `lost=0`)** | `v=0 ms`, `p=0 ms` |
+| End-to-end `50x5 MB` batch (BBR `4s 512K d2`) | — | **`210.1 MB/s` (`1,190 ms`, `td 79 ms`)** | `v=0 ms`, `p=11 ms` |
+| End-to-end `5 MB` photo (cold, BBR) | — | **`64.9 MB/s` (`77 ms`, `td 79 ms`, `lost=0`)** | Outcome < teardown |
