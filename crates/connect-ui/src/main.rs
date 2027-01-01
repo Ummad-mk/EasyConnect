@@ -2257,6 +2257,7 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
+            gpui_kit::init(cx);
             let size_pair = if share_mode {
                 (px(680.), px(480.))
             } else {
