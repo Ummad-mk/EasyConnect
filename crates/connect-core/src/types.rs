@@ -138,6 +138,8 @@ pub struct PeerSummary {
     pub trusted: bool,
     pub online: bool,
     pub last_seen_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_addr: Option<String>,
 }
 
 /// Sanitize a peer-provided display name (strip control characters and bound length).

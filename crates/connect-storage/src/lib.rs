@@ -19,6 +19,8 @@ pub struct TrustedPeerRecord {
     pub fingerprint: Fingerprint,
     pub paired_at_unix: i64,
     pub last_seen_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_addr: Option<String>,
     pub revoked: bool,
 }
 
@@ -99,6 +101,7 @@ impl Store {
                     fingerprint TEXT NOT NULL UNIQUE,
                     paired_at_unix INTEGER NOT NULL,
                     last_seen_unix INTEGER,
+                    last_addr TEXT,
                     revoked INTEGER NOT NULL DEFAULT 0
                 );
 
@@ -144,9 +147,20 @@ impl Store {
                     created_at_unix INTEGER NOT NULL,
                     updated_at_unix INTEGER NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS local_send_sources (
+                    operation_id TEXT PRIMARY KEY,
+                    paths_json TEXT NOT NULL,
+                    FOREIGN KEY (operation_id) REFERENCES local_send_operations(operation_id) ON DELETE CASCADE
+                );
                 ",
             )
-            .map_err(map_db)
+            .map_err(map_db)?;
+        // Additive migration for pre-existing databases without `last_addr`.
+        let _ = self
+            .conn
+            .execute("ALTER TABLE trusted_peers ADD COLUMN last_addr TEXT", []);
+        Ok(())
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
@@ -208,13 +222,24 @@ impl Store {
     pub fn get_peer(&self, device_id: &DeviceId) -> Result<Option<TrustedPeerRecord>> {
         self.conn
             .query_row(
-                "SELECT device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, revoked
+                "SELECT device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, last_addr, revoked
                  FROM trusted_peers WHERE device_id = ?1",
                 params![device_id.as_str()],
                 row_to_peer,
             )
             .optional()
             .map_err(map_db)
+    }
+
+    /// Cache the last authenticated socket address and refresh `last_seen_unix` for a peer.
+    pub fn update_peer_endpoint(&self, device_id: &DeviceId, addr: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE trusted_peers SET last_addr = ?2, last_seen_unix = ?3 WHERE device_id = ?1",
+                params![device_id.as_str(), addr, now_unix()],
+            )
+            .map_err(map_db)?;
+        Ok(())
     }
 
     pub fn is_trusted_fingerprint(&self, fingerprint: &Fingerprint) -> Result<bool> {
@@ -233,7 +258,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, revoked
+                "SELECT device_id, name, os, fingerprint, paired_at_unix, last_seen_unix, last_addr, revoked
                  FROM trusted_peers ORDER BY paired_at_unix DESC",
             )
             .map_err(map_db)?;
@@ -520,6 +545,64 @@ impl Store {
             .map_err(map_db)?;
         Ok(())
     }
+
+    /// Persist the validated source paths of a queued `send_local_files` operation
+    /// so the offline worker can resume sending after reconnect or agent restart.
+    pub fn save_local_send_sources(&self, operation_id: &str, paths: &[String]) -> Result<()> {
+        let json = serde_json::to_string(paths)
+            .map_err(|e| ConnectError::Storage(format!("serialize sources: {e}")))?;
+        self.conn
+            .execute(
+                "INSERT INTO local_send_sources (operation_id, paths_json)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(operation_id) DO UPDATE SET paths_json = excluded.paths_json",
+                params![operation_id, json],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
+
+    /// Return queued `send_local_files` operations along with their persisted source paths.
+    pub fn list_queued_local_sends(&self) -> Result<Vec<(LocalSendOpRecord, Vec<String>)>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT o.operation_id, o.request_fingerprint, o.transfer_id, o.device_id,
+                        o.item_count, o.total_bytes, o.revision, o.state,
+                        o.created_at_unix, o.updated_at_unix, s.paths_json
+                 FROM local_send_operations o
+                 INNER JOIN local_send_sources s ON s.operation_id = o.operation_id
+                 WHERE o.state = 'queued'
+                 ORDER BY o.created_at_unix ASC",
+            )
+            .map_err(map_db)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let rec = LocalSendOpRecord {
+                    operation_id: row.get(0)?,
+                    request_fingerprint: row.get(1)?,
+                    transfer_id: row.get(2)?,
+                    device_id: row.get(3)?,
+                    item_count: row.get(4)?,
+                    total_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+                    revision: row.get::<_, i64>(6)?.max(1) as u64,
+                    state: row.get(7)?,
+                    created_at_unix: row.get(8)?,
+                    updated_at_unix: row.get(9)?,
+                };
+                let paths_json: String = row.get(10)?;
+                Ok((rec, paths_json))
+            })
+            .map_err(map_db)?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (rec, json) = r.map_err(map_db)?;
+            if let Ok(paths) = serde_json::from_str::<Vec<String>>(&json) {
+                out.push((rec, paths));
+            }
+        }
+        Ok(out)
+    }
 }
 
 fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedPeerRecord> {
@@ -529,7 +612,8 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedPeerRecord> {
     let fp_s: String = row.get(3)?;
     let paired_at_unix: i64 = row.get(4)?;
     let last_seen_unix: Option<i64> = row.get(5)?;
-    let revoked_i: i64 = row.get(6)?;
+    let last_addr: Option<String> = row.get(6)?;
+    let revoked_i: i64 = row.get(7)?;
     let device_id = DeviceId::parse(&id_s).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
     })?;
@@ -544,6 +628,7 @@ fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedPeerRecord> {
         fingerprint,
         paired_at_unix,
         last_seen_unix,
+        last_addr,
         revoked: revoked_i != 0,
     })
 }
@@ -573,6 +658,14 @@ mod tests {
             .add_trusted_peer(&id, "Laptop", DeviceOs::Windows, &fp)
             .unwrap();
         assert!(store.is_trusted_fingerprint(&fp).unwrap());
+
+        store
+            .update_peer_endpoint(&id, "192.168.1.42:44551")
+            .unwrap();
+        assert_eq!(
+            store.get_peer(&id).unwrap().unwrap().last_addr.as_deref(),
+            Some("192.168.1.42:44551")
+        );
 
         let policy = store.get_policy(&id).unwrap();
         assert_eq!(
