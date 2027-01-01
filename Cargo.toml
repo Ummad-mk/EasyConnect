@@ -46,6 +46,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 mdns-sd = "0.13"
 ring = "0.17"
+socket2 = "0.5"
 blake3 = "1"
 unicode-normalization = "0.1"
 rusqlite = { version = "0.37", features = ["bundled"] }

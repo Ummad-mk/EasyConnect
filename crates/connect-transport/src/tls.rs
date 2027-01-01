@@ -105,12 +105,29 @@ impl ClientCertVerifier for PinnedFingerprintVerifier {
     }
 }
 
-fn transport_config() -> Arc<quinn::TransportConfig> {
+/// Congestion-control profile used for QUIC benchmarking and transport tuning.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CongestionProfile {
+    /// BBR with a 256 KiB initial window (production default for LAN/hotspot bursts).
+    #[default]
+    Bbr,
+    /// Quinn default congestion controller (CUBIC, default initial window).
+    Cubic,
+}
+
+fn transport_config(profile: CongestionProfile) -> Arc<quinn::TransportConfig> {
     let mut cfg = quinn::TransportConfig::default();
-    // Use BBR with a LAN-sized initial window so short/medium videos skip slow-start ramp.
-    let mut bbr = quinn::congestion::BbrConfig::default();
-    bbr.initial_window(256 * 1024);
-    cfg.congestion_controller_factory(Arc::new(bbr));
+    match profile {
+        CongestionProfile::Bbr => {
+            // Use BBR with a LAN-sized initial window so short/medium videos skip slow-start ramp.
+            let mut bbr = quinn::congestion::BbrConfig::default();
+            bbr.initial_window(256 * 1024);
+            cfg.congestion_controller_factory(Arc::new(bbr));
+        }
+        CongestionProfile::Cubic => {
+            cfg.congestion_controller_factory(Arc::new(quinn::congestion::CubicConfig::default()));
+        }
+    }
     cfg.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
     cfg.receive_window(quinn::VarInt::from_u32(64 << 20));
     cfg.send_window(64 << 20);
@@ -121,6 +138,13 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
 }
 
 pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig> {
+    server_config_with_profile(me, CongestionProfile::default())
+}
+
+pub fn server_config_with_profile(
+    me: &Identity,
+    profile: CongestionProfile,
+) -> Result<quinn::ServerConfig> {
     let mut tls = rustls::ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| ConnectError::Transport(format!("TLS server version: {e}")))?
@@ -131,11 +155,18 @@ pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| ConnectError::Transport(format!("QUIC server crypto: {e}")))?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(transport_config(profile));
     Ok(cfg)
 }
 
 pub fn client_config(me: &Identity) -> Result<quinn::ClientConfig> {
+    client_config_with_profile(me, CongestionProfile::default())
+}
+
+pub fn client_config_with_profile(
+    me: &Identity,
+    profile: CongestionProfile,
+) -> Result<quinn::ClientConfig> {
     let mut tls = rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| ConnectError::Transport(format!("TLS client version: {e}")))?
@@ -147,7 +178,7 @@ pub fn client_config(me: &Identity) -> Result<quinn::ClientConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| ConnectError::Transport(format!("QUIC client crypto: {e}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(transport_config(profile));
     Ok(cfg)
 }
 

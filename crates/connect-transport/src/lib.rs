@@ -11,6 +11,7 @@ pub mod transfer_wire;
 pub use dispatch::{IncomingPayload, receive_incoming};
 pub use quinn::Connection;
 pub use session::SessionCoordinator;
+pub use tls::CongestionProfile;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,12 +28,49 @@ pub struct TransportEndpoint {
     identity: Arc<Identity>,
 }
 
+/// Target UDP socket send/receive buffer size (4 MiB, best-effort OS clamping).
+/// Eliminates micro-burst packet drops on high-rate LAN / Wi-Fi 6 transfers.
+const UDP_SOCKET_BUFFER_BYTES: usize = 4 << 20;
+
+fn bind_udp_socket(bind_addr: SocketAddr) -> Result<std::net::UdpSocket> {
+    use socket2::{Domain, Protocol, Socket, Type};
+    let domain = Domain::for_address(bind_addr);
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+        .map_err(|e| ConnectError::Transport(format!("create UDP socket: {e}")))?;
+    // Best-effort: kernels may clamp below 4 MiB (e.g. Android net.core.rmem_max).
+    let _ = socket.set_recv_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_BYTES);
+    socket
+        .set_nonblocking(true)
+        .map_err(|e| ConnectError::Transport(format!("UDP nonblocking: {e}")))?;
+    socket
+        .bind(&bind_addr.into())
+        .map_err(|e| ConnectError::Transport(format!("bind UDP socket: {e}")))?;
+    Ok(socket.into())
+}
+
 impl TransportEndpoint {
     pub fn bind(bind_addr: SocketAddr, identity: Arc<Identity>) -> Result<Self> {
-        let server_cfg = tls::server_config(&identity)?;
-        let client_cfg = tls::client_config(&identity)?;
-        let mut endpoint = quinn::Endpoint::server(server_cfg, bind_addr)
-            .map_err(|e| ConnectError::Transport(format!("bind QUIC endpoint: {e}")))?;
+        Self::bind_with_profile(bind_addr, identity, CongestionProfile::default())
+    }
+
+    pub fn bind_with_profile(
+        bind_addr: SocketAddr,
+        identity: Arc<Identity>,
+        profile: CongestionProfile,
+    ) -> Result<Self> {
+        let server_cfg = tls::server_config_with_profile(&identity, profile)?;
+        let client_cfg = tls::client_config_with_profile(&identity, profile)?;
+        let socket = bind_udp_socket(bind_addr)?;
+        let runtime = quinn::default_runtime()
+            .ok_or_else(|| ConnectError::Transport("no async runtime available for QUIC".into()))?;
+        let mut endpoint = quinn::Endpoint::new(
+            quinn::EndpointConfig::default(),
+            Some(server_cfg),
+            socket,
+            runtime,
+        )
+        .map_err(|e| ConnectError::Transport(format!("bind QUIC endpoint: {e}")))?;
         endpoint.set_default_client_config(client_cfg);
         Ok(Self { endpoint, identity })
     }

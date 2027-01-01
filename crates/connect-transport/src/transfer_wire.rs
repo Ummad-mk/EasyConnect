@@ -25,6 +25,47 @@ pub const MAX_PARALLEL_STREAMS: usize = 4;
 /// Number of recycled buffers per stream pipeline (4 × 512 KiB = 2 MiB ceiling per stream).
 const PIPE_DEPTH: usize = 4;
 
+/// Snapshot of Quinn path/transport counters captured right after a transfer completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuicStatsSnapshot {
+    pub rtt_ms: u64,
+    pub cwnd_kb: u64,
+    pub lost_packets: u64,
+    pub sent_packets: u64,
+    pub congestion_events: u64,
+}
+
+impl QuicStatsSnapshot {
+    pub fn from_conn(conn: &quinn::Connection) -> Self {
+        let s = conn.stats();
+        Self {
+            rtt_ms: s.path.rtt.as_millis() as u64,
+            cwnd_kb: s.path.cwnd / 1024,
+            lost_packets: s.path.lost_packets,
+            sent_packets: s.path.sent_packets,
+            congestion_events: s.path.congestion_events,
+        }
+    }
+}
+
+/// Tunable pipeline parameters for controlled benchmark sweeps (streams, chunk size, buffer pool depth).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineTuning {
+    pub max_parallel: usize,
+    pub chunk_size: usize,
+    pub pipe_depth: usize,
+}
+
+impl Default for PipelineTuning {
+    fn default() -> Self {
+        Self {
+            max_parallel: MAX_PARALLEL_STREAMS,
+            chunk_size: CHUNK_SIZE,
+            pipe_depth: PIPE_DEPTH,
+        }
+    }
+}
+
 /// Privacy-safe stage timing metrics for an outgoing EasyDrop transfer (no names or paths).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TransferTimings {
@@ -34,6 +75,7 @@ pub struct TransferTimings {
     pub first_byte_ms: Option<u128>,
     pub last_byte_ms: u128,
     pub total_ms: u128,
+    pub quic: QuicStatsSnapshot,
 }
 
 /// Privacy-safe stage timing metrics for an incoming EasyDrop transfer (no names or paths).
@@ -46,6 +88,7 @@ pub struct ReceiveTimings {
     pub verify_ms: u128,
     pub publish_ms: u128,
     pub total_ms: u128,
+    pub quic: QuicStatsSnapshot,
 }
 
 /// Source handle for a regular file: either a local filesystem path or an already-open `File`
@@ -99,8 +142,25 @@ pub async fn send_sources_timed_with_concurrency(
     sources: Vec<Option<TransferSource>>,
     max_concurrency: usize,
 ) -> Result<TransferTimings> {
+    let tuning = PipelineTuning {
+        max_parallel: max_concurrency,
+        ..PipelineTuning::default()
+    };
+    send_sources_tuned(conn, transfer_id, items, sources, tuning).await
+}
+
+/// Send validated items with explicit [`PipelineTuning`] parameters for controlled benchmarks.
+pub async fn send_sources_tuned(
+    conn: &quinn::Connection,
+    transfer_id: &str,
+    items: &[TransferItem],
+    sources: Vec<Option<TransferSource>>,
+    tuning: PipelineTuning,
+) -> Result<TransferTimings> {
     let start = Instant::now();
-    let max_conc = max_concurrency.clamp(1, 16);
+    let max_conc = tuning.max_parallel.clamp(1, 16);
+    let chunk_size = tuning.chunk_size.clamp(64 * 1024, 4 * 1024 * 1024);
+    let pipe_depth = tuning.pipe_depth.clamp(1, 8);
     let total_bytes = validate_manifest(items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)?;
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()
@@ -171,7 +231,18 @@ pub async fn send_sources_timed_with_concurrency(
         let tx_id = transfer_id.to_string();
         let size = item.size;
         join_set.spawn(async move {
-            let res = stream_one_file(&conn_c, &tx_id, idx as u32, size, offset, src, start).await;
+            let res = stream_one_file(
+                &conn_c,
+                &tx_id,
+                idx as u32,
+                size,
+                offset,
+                src,
+                chunk_size,
+                pipe_depth,
+                start,
+            )
+            .await;
             (idx, res)
         });
     }
@@ -204,6 +275,7 @@ pub async fn send_sources_timed_with_concurrency(
                 first_byte_ms,
                 last_byte_ms,
                 total_ms: start.elapsed().as_millis(),
+                quic: QuicStatsSnapshot::from_conn(conn),
             };
             tracing::info!(
                 target: "easydrop_perf",
@@ -213,6 +285,10 @@ pub async fn send_sources_timed_with_concurrency(
                 first_byte_ms = ?timings.first_byte_ms,
                 last_byte_ms = timings.last_byte_ms,
                 total_ms = timings.total_ms,
+                rtt_ms = timings.quic.rtt_ms,
+                cwnd_kb = timings.quic.cwnd_kb,
+                lost_packets = timings.quic.lost_packets,
+                congestion_events = timings.quic.congestion_events,
                 "transfer complete"
             );
             Ok(timings)
@@ -228,6 +304,7 @@ pub async fn send_sources_timed_with_concurrency(
 }
 
 /// Pipelined single-file sender with a recycled bounded buffer pool (zero steady-state allocs).
+#[allow(clippy::too_many_arguments)]
 async fn stream_one_file(
     conn: &quinn::Connection,
     transfer_id: &str,
@@ -235,6 +312,8 @@ async fn stream_one_file(
     expected_size: u64,
     offset: u64,
     src: TransferSource,
+    target_chunk_size: usize,
+    target_pipe_depth: usize,
     start: Instant,
 ) -> Result<(String, u64, Option<u128>)> {
     let mut stream = conn
@@ -248,11 +327,11 @@ async fn stream_one_file(
     };
     write_frame(&mut stream, &hdr, MAX_CONTROL_FRAME).await?;
 
-    let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
-    let pool_slots = if expected_size <= CHUNK_SIZE as u64 {
+    let chunk_cap = expected_size.max(1).min(target_chunk_size as u64) as usize;
+    let pool_slots = if expected_size <= target_chunk_size as u64 {
         1
     } else {
-        PIPE_DEPTH
+        target_pipe_depth
     };
     let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
     let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
@@ -348,6 +427,19 @@ pub async fn receive_transfer_timed<F>(
 where
     F: FnOnce(&TransferOffer) -> bool,
 {
+    receive_transfer_tuned(conn, dest_root, approve, PipelineTuning::default()).await
+}
+
+/// Receive an incoming transfer with explicit [`PipelineTuning`] parameters for benchmarks.
+pub async fn receive_transfer_tuned<F>(
+    conn: &quinn::Connection,
+    dest_root: &Path,
+    approve: F,
+    tuning: PipelineTuning,
+) -> Result<(String, u64, usize, ReceiveTimings)>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
     let start = Instant::now();
     let (ctrl_send, mut ctrl_recv) = conn
         .accept_bi()
@@ -363,7 +455,17 @@ where
         }
     };
 
-    receive_transfer_offer_timed(conn, ctrl_send, ctrl_recv, offer, dest_root, approve, start).await
+    receive_transfer_offer_timed(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        offer,
+        dest_root,
+        approve,
+        tuning,
+        start,
+    )
+    .await
 }
 
 /// Process an already-read [`TransferOffer`] on an accepted bidirectional control stream.
@@ -385,6 +487,7 @@ where
         offer,
         dest_root,
         approve,
+        PipelineTuning::default(),
         Instant::now(),
     )
     .await?;
@@ -399,11 +502,15 @@ async fn receive_transfer_offer_timed<F>(
     offer: TransferOffer,
     dest_root: &Path,
     approve: F,
+    tuning: PipelineTuning,
     start: Instant,
 ) -> Result<(String, u64, usize, ReceiveTimings)>
 where
     F: FnOnce(&TransferOffer) -> bool,
 {
+    let max_conc = tuning.max_parallel.clamp(1, 16);
+    let chunk_size = tuning.chunk_size.clamp(64 * 1024, 4 * 1024 * 1024);
+    let pipe_depth = tuning.pipe_depth.clamp(1, 8);
     let total_bytes = match validate_manifest(&offer.items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)
     {
         Ok(b) => b,
@@ -501,7 +608,7 @@ where
 
     for _ in 0..expected_files {
         // Keep active receive workers bounded so 1,000+ file batches stay flat in memory.
-        while join_set.len() >= MAX_PARALLEL_STREAMS {
+        while join_set.len() >= max_conc {
             let Some(joined) = join_set.join_next().await else {
                 break;
             };
@@ -548,7 +655,16 @@ where
         let expected_size = item.size;
         let offset = hdr.offset;
         join_set.spawn(async move {
-            let res = receive_one_file(recv, stage, offset, expected_size, start).await;
+            let res = receive_one_file(
+                recv,
+                stage,
+                offset,
+                expected_size,
+                chunk_size,
+                pipe_depth,
+                start,
+            )
+            .await;
             (idx, res)
         });
     }
@@ -663,6 +779,7 @@ where
         verify_ms,
         publish_ms,
         total_ms: start.elapsed().as_millis(),
+        quic: QuicStatsSnapshot::from_conn(conn),
     };
     tracing::info!(
         target: "easydrop_rx_perf",
@@ -673,6 +790,10 @@ where
         verify_ms = timings.verify_ms,
         publish_ms = timings.publish_ms,
         total_ms = timings.total_ms,
+        rtt_ms = timings.quic.rtt_ms,
+        cwnd_kb = timings.quic.cwnd_kb,
+        lost_packets = timings.quic.lost_packets,
+        congestion_events = timings.quic.congestion_events,
         "receive complete"
     );
 
@@ -680,18 +801,21 @@ where
 }
 
 /// Pipelined single-file receiver with recycled buffer pool and inline BLAKE3 hashing.
+#[allow(clippy::too_many_arguments)]
 async fn receive_one_file(
     mut recv: quinn::RecvStream,
     stage: PathBuf,
     offset: u64,
     expected_size: u64,
+    target_chunk_size: usize,
+    target_pipe_depth: usize,
     start: Instant,
 ) -> Result<(String, Option<u128>)> {
-    let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
-    let pool_slots = if expected_size <= CHUNK_SIZE as u64 {
+    let chunk_cap = expected_size.max(1).min(target_chunk_size as u64) as usize;
+    let pool_slots = if expected_size <= target_chunk_size as u64 {
         1
     } else {
-        PIPE_DEPTH
+        target_pipe_depth
     };
     let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
     let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_slots);

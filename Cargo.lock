@@ -313,6 +313,7 @@ dependencies = [
  "quinn",
  "ring",
  "rustls",
+ "socket2 0.5.10",
  "tokio",
  "tracing",
 ]
