@@ -9,6 +9,7 @@ pub mod tls;
 pub mod transfer_wire;
 
 pub use dispatch::{IncomingPayload, receive_incoming};
+pub use quinn::Connection;
 pub use session::SessionCoordinator;
 
 use std::net::SocketAddr;
