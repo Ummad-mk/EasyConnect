@@ -21,4 +21,8 @@
 | Guest Wi-Fi / multicast blocked | Manual endpoint fallback or clear error | Pending hardware |
 | Sleep/wake (1, 5, 20, 30, 60 min) | No duplicate instances, no EasyShell freeze, clean reconnect | Pending hardware |
 | Multi-GB file (>4 GB) | Bounded RAM, resumable, verified BLAKE3 | Pending hardware |
-| Windows ↔ Android on LAN | Bidirectional pairing & transfer | Pending Android SDK & device |
+| Windows ↔ Android pairing (SM-A556E) | mTLS 1.3 pairing + 6-digit code | Verified (`2027-01-01`) |
+| Android → Windows 2.4 GHz `12.85 MB` MP4 (Cubic, `256 KiB`) | Baseline | `3,059 ms`, first byte `14 ms`, `4.20 MB/s` |
+| Android → Windows 2.4 GHz `12.85 MB` MP4 (BBR rx, `256 KiB`) | Channel 6, `144.4 Mbps` PHY | `1,948 ms`, first byte `10 ms`, `6.60 MB/s` |
+| Android → Windows 5 GHz `12.85 MB` MP4 (BBR, `1 MiB`) | Ch 149, `866.7 Mbps` PHY | `646 ms`, first byte `12 ms`, `19.9 MB/s` |
+| Android → Windows `2,787 B` PNG (auto-receive) | 1 tap, 0 prompts | `67 ms`, first byte `21 ms` |
