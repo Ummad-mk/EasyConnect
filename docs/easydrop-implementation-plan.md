@@ -1,4 +1,4 @@
-# EasyDrop implementation plan — target 3–4× current transfer speed
+# EasyDrop implementation plan — sustain 120 MB/s from Android to Windows
 
 **Status** · Proposed
 
@@ -26,56 +26,50 @@ These are proposed targets. AirDrop and EasyDrop hardware measurements are pendi
 3. Record both screens on one external camera for comparable start and end timestamps. Use the same operator and interaction script. Separate a recent repeat send from a fresh connection after idle. Log EasyDrop stage durations locally to explain slow runs. Keep failed attempts and timeouts in the results, with a predefined timeout per workload.
 4. Use 30 runs per case for development and at least 100 per case for release timing. Report sample size, median, p95, first-attempt success, and uncertainty for each case. If the measured lead is inconclusive, collect more runs. Publish a speed claim only for configurations that clear the targets. Windows-only results cannot establish a phone-to-PC win.
 
-## Speed target against EasyConnect revision `5b9ec56`
+## 120 MB/s Android → Windows target
 
-Use release builds of this revision as the fixed baseline. Target **3× median speed, stretching to 4×**, separately for each workload and direction. For the same payload, divide baseline elapsed time by candidate elapsed time. A 12-second baseline needs 4 seconds for 3× or 3 seconds for 4×. Report p95 alongside the median and reject regressions in p95 or reliability. Keep the AirDrop comparison separate.
+Use decimal MB throughout. The reported 50 MB/s requires a **2.4×** increase to sustain 120 MB/s. The [test matrix](test-matrix.md) also records 63.9 and 67 MB/s on experimental builds with different file sizes. Reproduce each workload with the same file and devices before comparing changes.
 
-| Workload | Primary measurement | First experiment |
-| --- | --- | --- |
-| 50 photos, 250 MB total | Time from first send to all 50 verified and ready | Batch Android sends into one offer and connection. Compare against 50 existing single sends with user think time excluded. Report Windows batch results separately. |
-| 500 MB video and 1 GB video | Verified payload MB/s from first payload received through final publication, plus full send time | Separate provider read, network, storage write, and verification costs. Test each direction. |
-| 1,000 small files | Verified files per second including manifest and publication | Profile metadata access, per-file scheduling, and final renames. |
-| One 5 MB photo sent repeatedly | Selection to verified completion, cold and warm | Reuse the Android runtime and connection. Count startup, handshake, and teardown separately. |
+### 1. Qualify a network path with headroom
 
-### 0. Establish the ceiling before tuning
+The Windows PC reported 866.7 Mbps transmit and receive on 5 GHz channel 149 using 802.11ac. That works out to **108.34 MB/s before overhead**. At that negotiated rate even an ideal transfer falls short of the **960 Mbps of payload** required for 120 MB/s. Recheck the link during transfer. The Intel AX203 driver reports 802.11ax support.
 
-Add a release-mode benchmark in `connect-testkit` and on-device timing in `connect-mobile`. Use monotonic durations on each endpoint and a common transfer ID. Capture selection, source open, connection, offer, first receiver read, last write, verification, publication, outcome, and UI completion. The existing sender's `first_byte_ms` measures completion of the first local write. It misses Android setup and receiver arrival.
+- Keep the existing connection as a regression case. Record both endpoints’ negotiated rates under load, direction, signal, and whether both devices share one radio channel.
+- First test a PC connected to the access point by 2.5 GbE and the phone on a fast Wi-Fi 6 or better link. Confirm actual throughput. For a wireless-only setup, compare a faster access point with separate radios for the two devices or a direct connection where supported. Include setup time in the UX comparison.
+- Measure sustained phone-to-PC throughput with an independent memory-to-memory test and then encrypted in-memory QUIC. Aim for at least 150 MB/s of application throughput in the independent test as a proposed engineering margin. Below 120 MB/s, investigate the path before tuning file I/O. Record the best repeatable speed on each supported path.
 
-Measure in-memory QUIC throughput, standalone disk and Android provider reads, destination writes, and BLAKE3 speed on the same devices. Record CPU, peak memory, retries, loss, and time blocked on queues. Alternate baseline and candidate with identical data, power state, and network. Use loopback to isolate CPU costs and physical devices to decide what ships.
+### 2. Establish the software baseline
 
-For large files, compare baseline throughput to the slowest sustained stage. If baseline is already above one-third of that ceiling, reaching 3× requires improving the limiting stage or changing the path. A 4× time reduction requires removing at least 75% of elapsed time. Use measured critical-path time to prioritize work. Do not add estimated gains from overlapping stages.
+The working tree at `c481fbd` includes Android multi-file sending, a shared runtime, direct descriptors for known-size files, reusable 512 KiB buffers, bounded scheduling, and inline BLAKE3 for fresh receives. Resume still validates the entire staged file. Preserve these optimizations and measure their costs separately.
 
-### 1. Batch Android photo sends first
+Two release runs of the local `bench_easydrop` working copy produced the following results. Both endpoints ran on this Windows PC. Cold-case wall time includes endpoint teardown. These runs are exploratory and exclude the Android device and Wi-Fi.
 
-`MainActivity.kt` handles one shared URI. Both mobile send functions in `crates/connect-mobile/src/lib.rs` build a runtime, bind an endpoint, connect, send, and wait for shutdown per invocation. The Rust sender already supports multiple files.
+| Workload | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| 250 MB single video | 90.3 MB/s | 121.1 MB/s |
+| 50 × 5 MB photo batch | 64.9 MB/s | 36.1 MB/s |
+| 1,000 × 100 KB files | 39.5 MB/s | 40.8 MB/s |
+| 250 MB local read and hash | 739.6 MB/s | 714.3 MB/s |
 
-- Add Android multi-select and `ACTION_SEND_MULTIPLE`. Pass one batch through `NativeBridge.kt` to one manifest, offer, approval, and QUIC connection. Open descriptors lazily within the active stream limit. Close each on success, failure, or cancellation.
-- Keep the existing direct Storage Access Framework descriptor path for known-size sources. For unknown sizes, check provider metadata and descriptor length. If still unknown, design a negotiated bounded streaming mode with enforced quotas. Until supported, surface the limitation before sending. Test a 500 MB video with **zero full-file cache writes**. Exercise non-seekable providers and revoked access.
-- Reuse a lifecycle-owned runtime and endpoint across sends. Support sequential offers on a trusted connection at both ends before caching sessions. Allow one active offer per connection until incoming streams can be routed unambiguously. Expire sessions on revocation, network change, or idle timeout. Move endpoint shutdown outside the user-visible completion path after receipt confirmation.
+Extend the harness to report time through the verified receiver outcome separately from teardown. Log queue waits, CPU per core, memory, QUIC loss, RTT, congestion window, sender source-read rate, and receiver write rate. Match endpoint logs by transfer ID and use local monotonic clocks. Measure Android provider reads directly on the same video. Record any cache fallback and require zero full-file cache copies for the 500 MB known-size case.
 
-### 2. Reduce the receiver's verification delay
+### 3. Optimize the limiting stage
 
-`receive_transfer_offer` waits for all files and the final hash list, then calls `finalize_verified_file` serially. Each call synchronously rereads the full staged file on an async worker.
+| Observation | Experiment and decision |
+| --- | --- |
+| Fast independent link, slow encrypted memory transfer | Profile QUIC packet processing, CPU, and socket drops. Compare the BBR configuration in `tls.rs` with Quinn defaults and measure packet batching. Change windows only when flow control stalls. |
+| Fast in-memory QUIC, slow single video | Time Android descriptor reads and Windows staged writes independently. Compare 128, 256, and 512 KiB chunks and two versus four reusable buffers. Keep the smallest configuration within 5% of peak that preserves p95 latency and memory bounds. |
+| Multiple files outperform a single video | Test 1, 2, 4, and 8 streams with the same total bytes. Set both ends for each experiment since the receiver currently caps at four. If one stream consistently limits throughput, prototype negotiated file ranges for seekable sources with bounded writes, exact range checks, resume, and whole-file verification. |
+| Slow photo batches or repeat sends | Profile Android source opening, connection setup, and final publication. Test sequential offers on a reused trusted connection. Expire sessions on revocation or network changes. |
+| Small files spend time in publication | Profile destination collision checks and renames. The local benchmark spent 809–824 ms publishing 1,000 files. Preserve unique destinations and crash recovery. |
 
-- Return the item index and completed staging path from each writer. Start bounded background readback and hashing as files close, overlapping remaining network transfers. Compare results by manifest index when the sender's hashes arrive. Publish only verified files. Preserve full staged-file verification on resume.
-- For a single large video, benchmark incremental readback of completed ranges while the remainder arrives. Retain full verification if concurrent reads compete with writes. Measure the gap between the last received byte and confirmed completion.
-- Reject duplicate indices, inconsistent resume offsets, and short files. Test cancellation, corruption, disk-full errors, and lost completion replies before increasing concurrency.
+### 4. Acceptance test
 
-### 3. Tune the existing pipeline
+Run 30 fresh transfers per workload for development and 100 for release on a qualified physical link. Alternate baseline and candidate. Use identical, already-compressed 500 MB and 1 GB videos and an opted-in receiving device. Report each direction separately. Measure original bytes divided by elapsed time from sender connection start through verified receiver confirmation. Also report share-to-ready time, including any source preparation, and sustained payload rate during streaming.
 
-`crates/connect-transport/src/transfer_wire.rs` already uses bounded Tokio channels in both directions, four parallel files, depth four, and single-pass sender hashing. Both loops allocate fresh 512 KiB buffers. The receiver fills a complete buffer or waits for EOF before handing data to disk.
-
-1. Recycle a bounded pool of buffers per stream. Test two reusable buffers against the current queue and measure allocation count, queue stalls, CPU, and peak memory.
-2. Sweep **1 / 2 / 4 / 8 concurrent files** at fixed chunk size on both ends. For the best configurations, compare 64, 128, 256, and 512 KiB chunks and queue depths 1, 2, and 4. Change one variable at a time. Keep the smallest configuration within 5% of best throughput that passes latency and memory checks.
-3. Drain completed tasks while scheduling more files so errors surface early and completed task records stay bounded. Run the 1,000-file workload and verify stable memory. Parallel files benefit batches. A single video still uses one stream.
-
-### 4. Change the network path only when measurements justify it
-
-`tls.rs` already configures BBR, a 256 KiB initial window, 16 MiB per stream, 64 MiB connection windows, and 16 incoming unidirectional streams. Compare the current profile with Quinn defaults on quiet and congested Wi-Fi. Inspect loss, RTT, flow-control stalls, and CPU before changing windows. If a single stream underuses the path while multiple streams saturate it, prototype negotiated file ranges with bounded writes, complete range accounting, resume, and whole-file verification. If Wi-Fi is saturated, test a direct link or hotspot and report its setup cost separately.
-
-### 5. Decide what ships
-
-Land each change independently with a baseline comparison. Run the combined candidate against the original revision using the benchmark protocol above. Record device pair, direction, workload, median, p95, MB/s, peak memory, success count, and measured ratio in the test matrix. Report unsupported cases and every missed target. Keep a 3× photo-batch result scoped to photo batches.
+- **Primary goal** — median Android → Windows speed of at least 120 MB/s for both videos. A 500 MB file takes at most 4.167 seconds and a 1 GB file at most 8.333 seconds at that rate. Calculate pass/fail from unrounded bytes and elapsed time.
+- **Consistency** — report p95 elapsed time and fraction of runs reaching 120 MB/s. Reject p95 or reliability regressions on the original link. Include failed attempts, retries, and thermal slowdown in results.
+- **Correctness** — require matching bytes, safe publication, cancellation, and successful resume after interruption. Keep the AirDrop comparison and the earlier 3–4× batch-speed aspiration separate from the absolute video target.
 
 ## Component boundaries
 
