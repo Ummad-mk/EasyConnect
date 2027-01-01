@@ -35,6 +35,29 @@ pub struct TransferHistoryRecord {
     pub completed_at_unix: i64,
 }
 
+/// Persisted idempotency record for an outgoing `send_local_files` operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSendOpRecord {
+    pub operation_id: String,
+    pub request_fingerprint: String,
+    pub transfer_id: String,
+    pub device_id: String,
+    pub item_count: u32,
+    pub total_bytes: u64,
+    pub revision: u64,
+    pub state: String,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+/// Result of attempting to durably register a `send_local_files` operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalSendOpOutcome {
+    Created(LocalSendOpRecord),
+    Deduplicated(LocalSendOpRecord),
+    Conflict { existing_transfer_id: String },
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -107,6 +130,19 @@ impl Store {
                     status TEXT NOT NULL,
                     error TEXT,
                     completed_at_unix INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS local_send_operations (
+                    operation_id TEXT PRIMARY KEY,
+                    request_fingerprint TEXT NOT NULL,
+                    transfer_id TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    item_count INTEGER NOT NULL,
+                    total_bytes INTEGER NOT NULL,
+                    revision INTEGER NOT NULL,
+                    state TEXT NOT NULL,
+                    created_at_unix INTEGER NOT NULL,
+                    updated_at_unix INTEGER NOT NULL
                 );
                 ",
             )
@@ -378,6 +414,112 @@ impl Store {
         }
         Ok(out)
     }
+
+    /// Look up a durable `send_local_files` operation by client `operation_id`.
+    pub fn get_local_send_operation(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<LocalSendOpRecord>> {
+        self.conn
+            .query_row(
+                "SELECT operation_id, request_fingerprint, transfer_id, device_id, item_count, total_bytes, revision, state, created_at_unix, updated_at_unix
+                 FROM local_send_operations WHERE operation_id = ?1",
+                params![operation_id],
+                |row| {
+                    Ok(LocalSendOpRecord {
+                        operation_id: row.get(0)?,
+                        request_fingerprint: row.get(1)?,
+                        transfer_id: row.get(2)?,
+                        device_id: row.get(3)?,
+                        item_count: row.get(4)?,
+                        total_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+                        revision: row.get::<_, i64>(6)?.max(1) as u64,
+                        state: row.get(7)?,
+                        created_at_unix: row.get(8)?,
+                        updated_at_unix: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_db)
+    }
+
+    /// Persist a `send_local_files` operation atomically with idempotency checking.
+    ///
+    /// - Matching `operation_id` + `request_fingerprint` returns `Deduplicated`.
+    /// - Matching `operation_id` + different fingerprint returns `Conflict`.
+    pub fn create_or_get_local_send_operation(
+        &self,
+        record: &LocalSendOpRecord,
+    ) -> Result<LocalSendOpOutcome> {
+        let tx = self.conn.unchecked_transaction().map_err(map_db)?;
+        let existing: Option<LocalSendOpRecord> = tx
+            .query_row(
+                "SELECT operation_id, request_fingerprint, transfer_id, device_id, item_count, total_bytes, revision, state, created_at_unix, updated_at_unix
+                 FROM local_send_operations WHERE operation_id = ?1",
+                params![record.operation_id],
+                |row| {
+                    Ok(LocalSendOpRecord {
+                        operation_id: row.get(0)?,
+                        request_fingerprint: row.get(1)?,
+                        transfer_id: row.get(2)?,
+                        device_id: row.get(3)?,
+                        item_count: row.get(4)?,
+                        total_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+                        revision: row.get::<_, i64>(6)?.max(1) as u64,
+                        state: row.get(7)?,
+                        created_at_unix: row.get(8)?,
+                        updated_at_unix: row.get(9)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(map_db)?;
+
+        if let Some(found) = existing {
+            tx.commit().map_err(map_db)?;
+            if found.request_fingerprint == record.request_fingerprint {
+                return Ok(LocalSendOpOutcome::Deduplicated(found));
+            }
+            return Ok(LocalSendOpOutcome::Conflict {
+                existing_transfer_id: found.transfer_id,
+            });
+        }
+
+        tx.execute(
+            "INSERT INTO local_send_operations
+             (operation_id, request_fingerprint, transfer_id, device_id, item_count, total_bytes, revision, state, created_at_unix, updated_at_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                record.operation_id,
+                record.request_fingerprint,
+                record.transfer_id,
+                record.device_id,
+                record.item_count,
+                record.total_bytes as i64,
+                record.revision as i64,
+                record.state,
+                record.created_at_unix,
+                record.updated_at_unix,
+            ],
+        )
+        .map_err(map_db)?;
+        tx.commit().map_err(map_db)?;
+        Ok(LocalSendOpOutcome::Created(record.clone()))
+    }
+
+    /// Update the lifecycle state and revision of an existing `send_local_files` operation.
+    pub fn update_local_send_state(&self, operation_id: &str, state: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE local_send_operations
+                 SET state = ?2, revision = revision + 1, updated_at_unix = ?3
+                 WHERE operation_id = ?1",
+                params![operation_id, state, now_unix()],
+            )
+            .map_err(map_db)?;
+        Ok(())
+    }
 }
 
 fn row_to_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<TrustedPeerRecord> {
@@ -462,5 +604,45 @@ mod tests {
 
         assert!(store.revoke_peer(&id).unwrap());
         assert!(!store.is_trusted_fingerprint(&fp).unwrap());
+    }
+
+    #[test]
+    fn local_send_operations_enforce_idempotency_and_conflict() {
+        let store = Store::open_in_memory().unwrap();
+        let rec = LocalSendOpRecord {
+            operation_id: "op-63".into(),
+            request_fingerprint: "fp-aaa".into(),
+            transfer_id: "tx-91".into(),
+            device_id: "0123456789abcdef0123".into(),
+            item_count: 1,
+            total_bytes: 128,
+            revision: 1,
+            state: "queued".into(),
+            created_at_unix: 1000,
+            updated_at_unix: 1000,
+        };
+        assert_eq!(
+            store.create_or_get_local_send_operation(&rec).unwrap(),
+            LocalSendOpOutcome::Created(rec.clone())
+        );
+        assert_eq!(
+            store.create_or_get_local_send_operation(&rec).unwrap(),
+            LocalSendOpOutcome::Deduplicated(rec.clone())
+        );
+        let mut conflicting = rec.clone();
+        conflicting.request_fingerprint = "fp-bbb".into();
+        assert_eq!(
+            store
+                .create_or_get_local_send_operation(&conflicting)
+                .unwrap(),
+            LocalSendOpOutcome::Conflict {
+                existing_transfer_id: "tx-91".into()
+            }
+        );
+        assert_eq!(store.get_local_send_operation("op-63").unwrap(), Some(rec));
+        store.update_local_send_state("op-63", "completed").unwrap();
+        let updated = store.get_local_send_operation("op-63").unwrap().unwrap();
+        assert_eq!(updated.state, "completed");
+        assert_eq!(updated.revision, 2);
     }
 }

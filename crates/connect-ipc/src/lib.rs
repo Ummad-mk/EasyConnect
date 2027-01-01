@@ -42,6 +42,80 @@ pub struct ClipboardItemDto {
     pub expires_at_unix: i64,
 }
 
+/// Shared remote root described with an opaque `root_id` (CN-03).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRootDto {
+    pub root_id: String,
+    pub label: String,
+    pub writable: bool,
+    pub deletable: bool,
+}
+
+/// Remote directory entry described with opaque identifiers and cursor paging (CN-03).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteEntryDto {
+    pub item_id: String,
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_ms: Option<i64>,
+}
+
+/// Status of an authorized remote file transfer (CN-04).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferStateDto {
+    Selected,
+    Queued,
+    AwaitingApproval,
+    Offered,
+    Accepted,
+    Transferring,
+    Running,
+    Verifying,
+    Verified,
+    Completed,
+    Rejected,
+    Expired,
+    Paused,
+    Cancelled,
+    Revoked,
+    Failed,
+}
+
+/// UI surface eligible to claim an incoming transfer offer for consent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfaceOwner {
+    Easyspace,
+    Easyfiles,
+    Hub,
+}
+
+/// Explicit user consent decision for a pending incoming transfer offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsentDecision {
+    Accept,
+    Reject,
+}
+
+/// Pending incoming transfer offer awaiting explicit user approval.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOfferDto {
+    pub offer_id: String,
+    pub device_id: String,
+    pub peer_name: String,
+    pub item_count: u32,
+    pub total_bytes: u64,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    #[serde(default)]
+    pub claim_owner: Option<SurfaceOwner>,
+    #[serde(default)]
+    pub claim_expires_at_unix: Option<i64>,
+}
+
 /// Requests sent by local EasySystem clients to `connect-agent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
@@ -75,6 +149,87 @@ pub enum IpcRequest {
     },
     ListIncomingClipboard,
     ClearIncomingClipboard,
+    /// Authorized remote browsing using opaque root/item IDs and cursors (CN-03).
+    ListRemoteRoots {
+        device_id: String,
+    },
+    ListRemotePage {
+        device_id: String,
+        root_id: String,
+        #[serde(default)]
+        parent_id: Option<String>,
+        #[serde(default)]
+        cursor: Option<String>,
+        limit: u32,
+    },
+    StatRemoteItem {
+        device_id: String,
+        root_id: String,
+        item_id: String,
+    },
+    PreviewRemoteItem {
+        device_id: String,
+        root_id: String,
+        item_id: String,
+        max_bytes: u32,
+    },
+    /// Authorized remote file transfers bound to peer, grant and digest (CN-04).
+    OfferTransfer {
+        device_id: String,
+        root_id: String,
+        item_id: String,
+        dest_hint: String,
+        expected_size: u64,
+        #[serde(default)]
+        expected_sha256: Option<String>,
+    },
+    AcceptTransfer {
+        transfer_id: String,
+    },
+    CancelTransfer {
+        transfer_id: String,
+    },
+    ResumeTransfer {
+        transfer_id: String,
+        peer_id: String,
+        grant_id: String,
+        expected_sha256: String,
+    },
+    TransferStatus {
+        transfer_id: String,
+    },
+    /// Queue user-selected local regular files for a paired device with durable idempotency.
+    SendLocalFiles {
+        request_id: String,
+        operation_id: String,
+        device_id: String,
+        paths: Vec<String>,
+    },
+    /// Reconcile an outgoing send job after an ambiguous timeout.
+    GetTransferByOperation {
+        request_id: String,
+        operation_id: String,
+    },
+    /// List incoming transfer offers currently awaiting explicit user consent.
+    ListPendingOffers {
+        request_id: String,
+    },
+    /// Acquire a single-owner UI lease for presenting an incoming offer prompt.
+    ClaimOffer {
+        request_id: String,
+        offer_id: String,
+        owner: SurfaceOwner,
+        lease_secs: u32,
+    },
+    /// Submit an explicit accept or reject decision for a pending incoming offer.
+    DecideOffer {
+        request_id: String,
+        operation_id: String,
+        offer_id: String,
+        decision: ConsentDecision,
+        #[serde(default)]
+        owner: Option<SurfaceOwner>,
+    },
     Stop,
 }
 
@@ -107,6 +262,68 @@ pub enum IpcResponse {
     },
     IncomingClipboard {
         items: Vec<ClipboardItemDto>,
+    },
+    RemoteRoots {
+        device_id: String,
+        roots: Vec<RemoteRootDto>,
+    },
+    RemotePage {
+        device_id: String,
+        root_id: String,
+        entries: Vec<RemoteEntryDto>,
+        next_cursor: Option<String>,
+    },
+    RemoteStat {
+        device_id: String,
+        root_id: String,
+        entry: RemoteEntryDto,
+    },
+    RemotePreview {
+        device_id: String,
+        root_id: String,
+        item_id: String,
+        mime_type: String,
+        data_base64: String,
+        truncated: bool,
+    },
+    TransferOffered {
+        transfer_id: String,
+    },
+    TransferProgress {
+        transfer_id: String,
+        state: TransferStateDto,
+        bytes_done: u64,
+        total_bytes: u64,
+        verified: bool,
+        error: Option<String>,
+    },
+    TransferQueued {
+        request_id: String,
+        operation_id: String,
+        transfer_id: String,
+        revision: u64,
+        #[serde(default)]
+        deduplicated: bool,
+    },
+    PendingOffers {
+        request_id: String,
+        offers: Vec<PendingOfferDto>,
+    },
+    OfferClaimed {
+        request_id: String,
+        offer_id: String,
+        claimed: bool,
+        owner: SurfaceOwner,
+        #[serde(default)]
+        claim_expires_at_unix: Option<i64>,
+    },
+    OfferDecided {
+        request_id: String,
+        operation_id: String,
+        offer_id: String,
+        state: TransferStateDto,
+        #[serde(default)]
+        already_decided: bool,
     },
     Ok {
         message: String,
@@ -463,6 +680,73 @@ mod tests {
         let parsed_resp: IpcResponse =
             serde_json::from_str(&serde_json::to_string(&clip_resp).unwrap()).unwrap();
         assert_eq!(parsed_resp, clip_resp);
+
+        let browse = IpcRequest::ListRemotePage {
+            device_id: "0123456789abcdef0123".into(),
+            root_id: "root-opaque-1".into(),
+            parent_id: None,
+            cursor: Some("cur-1".into()),
+            limit: 50,
+        };
+        let parsed_browse: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&browse).unwrap()).unwrap();
+        assert_eq!(parsed_browse, browse);
+
+        let offer = IpcRequest::OfferTransfer {
+            device_id: "0123456789abcdef0123".into(),
+            root_id: "root-opaque-1".into(),
+            item_id: "item-opaque-7".into(),
+            dest_hint: "report.pdf".into(),
+            expected_size: 4096,
+            expected_sha256: Some("aa".repeat(32)),
+        };
+        let parsed_offer: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&offer).unwrap()).unwrap();
+        assert_eq!(parsed_offer, offer);
+
+        let prog = IpcResponse::TransferProgress {
+            transfer_id: "tx-1".into(),
+            state: TransferStateDto::Verified,
+            bytes_done: 4096,
+            total_bytes: 4096,
+            verified: true,
+            error: None,
+        };
+        let parsed_prog: IpcResponse =
+            serde_json::from_str(&serde_json::to_string(&prog).unwrap()).unwrap();
+        assert_eq!(parsed_prog, prog);
+
+        let send_local = IpcRequest::SendLocalFiles {
+            request_id: "req-17".into(),
+            operation_id: "op-63".into(),
+            device_id: "0123456789abcdef0123".into(),
+            paths: vec![r"C:\Users\Example\Documents\Report.pdf".into()],
+        };
+        let parsed_local: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&send_local).unwrap()).unwrap();
+        assert_eq!(parsed_local, send_local);
+
+        let decide = IpcRequest::DecideOffer {
+            request_id: "req-24".into(),
+            operation_id: "op-dec-1".into(),
+            offer_id: "off-42".into(),
+            decision: ConsentDecision::Reject,
+            owner: Some(SurfaceOwner::Easyspace),
+        };
+        let parsed_decide: IpcRequest =
+            serde_json::from_str(&serde_json::to_string(&decide).unwrap()).unwrap();
+        assert_eq!(parsed_decide, decide);
+
+        let queued = IpcResponse::TransferQueued {
+            request_id: "req-17".into(),
+            operation_id: "op-63".into(),
+            transfer_id: "tx-91".into(),
+            revision: 1,
+            deduplicated: false,
+        };
+        let parsed_queued: IpcResponse =
+            serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
+        assert_eq!(parsed_queued, queued);
     }
 
     #[cfg(target_os = "windows")]

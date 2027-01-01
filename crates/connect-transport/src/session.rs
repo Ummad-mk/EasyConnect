@@ -69,6 +69,18 @@ impl SessionCoordinator {
         }
     }
 
+    /// Return one live connection belonging to `device_id`, if currently connected.
+    pub fn get_live(&self, device_id: &DeviceId) -> Option<quinn::Connection> {
+        let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let list = map.get_mut(device_id)?;
+        list.retain(|c| c.close_reason().is_none());
+        if list.is_empty() {
+            map.remove(device_id);
+            return None;
+        }
+        list.last().cloned()
+    }
+
     /// Whether `device_id` currently has at least one live connection.
     pub fn is_online(&self, device_id: &DeviceId) -> bool {
         let mut map = self.active.lock().unwrap_or_else(|e| e.into_inner());

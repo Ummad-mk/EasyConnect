@@ -24,6 +24,11 @@ pub fn staging_path_for(dest_root: &Path, transfer_id: &str, rel_path: &str) -> 
         .join(format!("{rel_path}{STAGING_SUFFIX}"))
 }
 
+/// Compute lowercase BLAKE3 hex digest for an in-memory byte slice.
+pub fn blake3_hex(data: &[u8]) -> String {
+    blake3::hash(data).to_hex().to_string()
+}
+
 /// Compute lowercase BLAKE3 hex digest by streaming the file in bounded chunks.
 pub fn blake3_file(path: &Path) -> Result<String> {
     let mut file = File::open(path)?;

@@ -152,6 +152,7 @@ name = "connect-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "connect-clipboard",
  "connect-core",
  "connect-identity",
  "connect-ipc",

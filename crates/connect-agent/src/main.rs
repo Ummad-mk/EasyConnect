@@ -1,5 +1,9 @@
 //! Standalone per-user EasyConnect agent & CLI controller.
 
+mod consent;
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod remote_service;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -15,7 +19,7 @@ use connect_identity::{Identity, InviteRegistry, PairingInvite, default_keystore
 use connect_ipc::{
     ClipboardItemDto, IPC_VERSION, IpcRequest, IpcResponse, PermissionEntry, TransferHistoryItem,
 };
-use connect_storage::{Store, TransferHistoryRecord};
+use connect_storage::{LocalSendOpOutcome, LocalSendOpRecord, Store, TransferHistoryRecord};
 use connect_theme::{Palette, ThemePref};
 use connect_transfer::collect_sources;
 use connect_transport::discovery::DiscoveryService;
@@ -381,6 +385,8 @@ async fn main() -> Result<()> {
             let sessions = Arc::new(SessionCoordinator::new());
             let clipboard_queue = Arc::new(Mutex::new(PendingClipboardQueue::new(32)));
             let visibility = Arc::new(Mutex::new(initial_vis));
+            let remote_service = Arc::new(Mutex::new(remote_service::RemoteService::new()));
+            let consent_registry = Arc::new(consent::PendingOfferRegistry::new());
             let shutdown = Arc::new(tokio::sync::Notify::new());
 
             let ep = TransportEndpoint::bind(bind_addr, identity.clone())?;
@@ -428,6 +434,8 @@ async fn main() -> Result<()> {
                 let rt_handle = tokio::runtime::Handle::current();
                 let vis_c = visibility.clone();
                 let disc_c = discovery.clone();
+                let remote_c = remote_service.clone();
+                let consent_c = consent_registry.clone();
                 let shutdown_c = shutdown.clone();
                 let hint_c = dev_id[..dev_id.len().min(12)].to_string();
 
@@ -448,6 +456,8 @@ async fn main() -> Result<()> {
                                 &vis_c,
                                 &disc_c,
                                 &hint_c,
+                                &remote_c,
+                                &consent_c,
                                 &shutdown_c,
                             )
                         });
@@ -486,15 +496,47 @@ async fn main() -> Result<()> {
                         let store_c = store.clone();
                         let sessions_c = sessions.clone();
                         let clip_c = clipboard_queue.clone();
+                        let consent_c = consent_registry.clone();
+                        let peer_name = store_c
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.get_peer(&peer_id).ok().flatten())
+                            .map(|p| p.name)
+                            .unwrap_or_else(|| peer_id.to_string());
                         tokio::spawn(async move {
                             let res = receive_incoming(&conn, &inbox_c, &policy, |offer| {
+                                let rx = consent_c.register_incoming(
+                                    offer.transfer_id.clone(),
+                                    peer_id.to_string(),
+                                    peer_name.clone(),
+                                    offer.items.len() as u32,
+                                    offer.total_bytes,
+                                    now_unix(),
+                                    consent::DEFAULT_OFFER_EXPIRY_SECS,
+                                );
                                 println!(
-                                    "Accepted transfer {} ({} bytes, {} items) from {peer_id}",
+                                    "Awaiting approval for transfer {} ({} bytes, {} items) from {peer_id} (expires in {}s)",
                                     offer.transfer_id,
                                     offer.total_bytes,
-                                    offer.items.len()
+                                    offer.items.len(),
+                                    consent::DEFAULT_OFFER_EXPIRY_SECS
                                 );
-                                true
+                                let approved = tokio::task::block_in_place(|| {
+                                    consent_c.wait_decision(
+                                        &offer.transfer_id,
+                                        rx,
+                                        Duration::from_secs(
+                                            consent::DEFAULT_OFFER_EXPIRY_SECS as u64,
+                                        ),
+                                    )
+                                });
+                                if !approved {
+                                    println!(
+                                        "Transfer {} from {peer_id} declined or expired; no files written.",
+                                        offer.transfer_id
+                                    );
+                                }
+                                approved
                             })
                             .await;
                             match &res {
@@ -628,6 +670,8 @@ fn handle_ipc(
     visibility: &Arc<Mutex<Visibility>>,
     discovery: &Option<Arc<Mutex<DiscoveryService>>>,
     mdns_hint: &str,
+    remote_service: &Arc<Mutex<remote_service::RemoteService>>,
+    consent_registry: &Arc<consent::PendingOfferRegistry>,
     shutdown: &Arc<tokio::sync::Notify>,
 ) -> IpcResponse {
     match req {
@@ -858,6 +902,432 @@ fn handle_ipc(
                 message: "clipboard queue cleared".into(),
             }
         }
+        IpcRequest::ListRemoteRoots { device_id } => {
+            let Ok(id) = DeviceId::parse(&device_id) else {
+                return IpcResponse::Error {
+                    message: "invalid device_id".into(),
+                };
+            };
+            let allowed = store.lock().ok().is_some_and(|db| {
+                db.get_peer(&id).ok().flatten().is_some_and(|p| !p.revoked)
+                    && db
+                        .get_policy(&id)
+                        .ok()
+                        .is_some_and(|policy| policy.is_permitted(Capability::RemoteFilesRead))
+            });
+            if !allowed {
+                return IpcResponse::Error {
+                    message: "remote_files_read grant required for this peer".into(),
+                };
+            }
+            match remote_service.lock() {
+                Ok(svc) => IpcResponse::RemoteRoots {
+                    device_id,
+                    roots: svc.list_roots(),
+                },
+                Err(_) => IpcResponse::Error {
+                    message: "remote service lock poisoned".into(),
+                },
+            }
+        }
+        IpcRequest::ListRemotePage {
+            device_id,
+            root_id,
+            parent_id,
+            cursor,
+            limit,
+        } => {
+            let Ok(id) = DeviceId::parse(&device_id) else {
+                return IpcResponse::Error {
+                    message: "invalid device_id".into(),
+                };
+            };
+            let allowed = store.lock().ok().is_some_and(|db| {
+                db.get_peer(&id).ok().flatten().is_some_and(|p| !p.revoked)
+                    && db
+                        .get_policy(&id)
+                        .ok()
+                        .is_some_and(|policy| policy.is_permitted(Capability::RemoteFilesRead))
+            });
+            if !allowed {
+                return IpcResponse::Error {
+                    message: "remote_files_read grant required for this peer".into(),
+                };
+            }
+            match remote_service
+                .lock()
+                .map_err(|_| "remote service lock poisoned".to_string())
+                .and_then(|mut svc| {
+                    svc.list_page(&root_id, parent_id.as_deref(), cursor.as_deref(), limit)
+                }) {
+                Ok((entries, next_cursor)) => IpcResponse::RemotePage {
+                    device_id,
+                    root_id,
+                    entries,
+                    next_cursor,
+                },
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        IpcRequest::StatRemoteItem {
+            device_id,
+            root_id,
+            item_id,
+        } => {
+            let Ok(id) = DeviceId::parse(&device_id) else {
+                return IpcResponse::Error {
+                    message: "invalid device_id".into(),
+                };
+            };
+            let allowed = store.lock().ok().is_some_and(|db| {
+                db.get_peer(&id).ok().flatten().is_some_and(|p| !p.revoked)
+                    && db
+                        .get_policy(&id)
+                        .ok()
+                        .is_some_and(|policy| policy.is_permitted(Capability::RemoteFilesRead))
+            });
+            if !allowed {
+                return IpcResponse::Error {
+                    message: "remote_files_read grant required for this peer".into(),
+                };
+            }
+            match remote_service
+                .lock()
+                .map_err(|_| "remote service lock poisoned".to_string())
+                .and_then(|svc| svc.stat_item(&root_id, &item_id))
+            {
+                Ok(entry) => IpcResponse::RemoteStat {
+                    device_id,
+                    root_id,
+                    entry,
+                },
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        IpcRequest::PreviewRemoteItem {
+            device_id,
+            root_id,
+            item_id,
+            max_bytes,
+        } => {
+            let Ok(id) = DeviceId::parse(&device_id) else {
+                return IpcResponse::Error {
+                    message: "invalid device_id".into(),
+                };
+            };
+            let allowed = store.lock().ok().is_some_and(|db| {
+                db.get_peer(&id).ok().flatten().is_some_and(|p| !p.revoked)
+                    && db
+                        .get_policy(&id)
+                        .ok()
+                        .is_some_and(|policy| policy.is_permitted(Capability::RemoteFilesRead))
+            });
+            if !allowed {
+                return IpcResponse::Error {
+                    message: "remote_files_read grant required for this peer".into(),
+                };
+            }
+            match remote_service
+                .lock()
+                .map_err(|_| "remote service lock poisoned".to_string())
+                .and_then(|svc| svc.preview_item(&root_id, &item_id, max_bytes))
+            {
+                Ok(IpcResponse::RemotePreview {
+                    root_id,
+                    item_id,
+                    mime_type,
+                    data_base64,
+                    truncated,
+                    ..
+                }) => IpcResponse::RemotePreview {
+                    device_id,
+                    root_id,
+                    item_id,
+                    mime_type,
+                    data_base64,
+                    truncated,
+                },
+                Ok(other) => other,
+                Err(message) => IpcResponse::Error { message },
+            }
+        }
+        IpcRequest::OfferTransfer {
+            device_id,
+            expected_size,
+            expected_sha256,
+            ..
+        } => {
+            let Ok(id) = DeviceId::parse(&device_id) else {
+                return IpcResponse::Error {
+                    message: "invalid device_id".into(),
+                };
+            };
+            let allowed = store.lock().ok().is_some_and(|db| {
+                db.get_peer(&id).ok().flatten().is_some_and(|p| !p.revoked)
+                    && db.get_policy(&id).ok().is_some_and(|policy| {
+                        policy.is_permitted(Capability::TransferSend)
+                            || policy.is_permitted(Capability::TransferReceive)
+                    })
+            });
+            if !allowed {
+                return IpcResponse::Error {
+                    message: "transfer grant required for this peer".into(),
+                };
+            }
+            match remote_service.lock() {
+                Ok(mut svc) => {
+                    // Bind the transfer record to this peer's transfer policy grant until
+                    // per-grant IDs are persisted in connect-storage.
+                    let grant_id = format!("transfer:{id}");
+                    let transfer_id =
+                        svc.offer_transfer(device_id, grant_id, expected_size, expected_sha256);
+                    IpcResponse::TransferOffered { transfer_id }
+                }
+                Err(_) => IpcResponse::Error {
+                    message: "remote service lock poisoned".into(),
+                },
+            }
+        }
+        IpcRequest::AcceptTransfer { transfer_id } => match remote_service.lock() {
+            Ok(mut svc) => svc.accept_transfer(&transfer_id),
+            Err(_) => IpcResponse::Error {
+                message: "remote service lock poisoned".into(),
+            },
+        },
+        IpcRequest::CancelTransfer { transfer_id } => match remote_service.lock() {
+            Ok(mut svc) => svc.cancel_transfer(&transfer_id),
+            Err(_) => IpcResponse::Error {
+                message: "remote service lock poisoned".into(),
+            },
+        },
+        IpcRequest::ResumeTransfer {
+            transfer_id,
+            peer_id,
+            grant_id,
+            expected_sha256,
+        } => {
+            let peer_still_permitted = DeviceId::parse(&peer_id).ok().is_some_and(|id| {
+                store.lock().ok().is_some_and(|db| {
+                    db.get_peer(&id).ok().flatten().is_some_and(|p| !p.revoked)
+                        && db.get_policy(&id).ok().is_some_and(|policy| {
+                            policy.is_permitted(Capability::TransferSend)
+                                || policy.is_permitted(Capability::TransferReceive)
+                        })
+                })
+            });
+            match remote_service.lock() {
+                Ok(mut svc) => svc.resume_transfer(
+                    &transfer_id,
+                    &peer_id,
+                    &grant_id,
+                    &expected_sha256,
+                    peer_still_permitted,
+                ),
+                Err(_) => IpcResponse::Error {
+                    message: "remote service lock poisoned".into(),
+                },
+            }
+        }
+        IpcRequest::TransferStatus { transfer_id } => match remote_service.lock() {
+            Ok(svc) => svc.transfer_status(&transfer_id),
+            Err(_) => IpcResponse::Error {
+                message: "remote service lock poisoned".into(),
+            },
+        },
+        IpcRequest::SendLocalFiles {
+            request_id,
+            operation_id,
+            device_id,
+            paths,
+        } => {
+            if operation_id.trim().is_empty() {
+                return IpcResponse::Error {
+                    message: "invalid_path: operation_id is required".into(),
+                };
+            }
+            let Ok(target_id) = DeviceId::parse(&device_id) else {
+                return IpcResponse::Error {
+                    message: "denied: invalid device_id".into(),
+                };
+            };
+            let allowed = store.lock().ok().is_some_and(|db| {
+                db.get_peer(&target_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| !p.revoked)
+                    && db
+                        .get_policy(&target_id)
+                        .ok()
+                        .is_some_and(|policy| policy.is_permitted(Capability::TransferSend))
+            });
+            if !allowed {
+                return IpcResponse::Error {
+                    message: "denied: transfer_send grant required for this peer".into(),
+                };
+            }
+            let (canonical_paths, total_bytes) = match consent::validate_local_send_paths(&paths) {
+                Ok(v) => v,
+                Err((code, msg)) => {
+                    return IpcResponse::Error {
+                        message: format!("{code}: {msg}"),
+                    };
+                }
+            };
+            let fp = consent::request_fingerprint(&target_id.to_string(), &canonical_paths);
+            let now = now_unix();
+            let candidate_tx_id = format!("tx-{}", &fp[..16]);
+            let record = LocalSendOpRecord {
+                operation_id: operation_id.clone(),
+                request_fingerprint: fp,
+                transfer_id: candidate_tx_id,
+                device_id: target_id.to_string(),
+                item_count: canonical_paths.len() as u32,
+                total_bytes,
+                revision: 1,
+                state: "queued".into(),
+                created_at_unix: now,
+                updated_at_unix: now,
+            };
+            let outcome = store
+                .lock()
+                .ok()
+                .and_then(|db| db.create_or_get_local_send_operation(&record).ok());
+            match outcome {
+                Some(LocalSendOpOutcome::Created(rec)) => {
+                    if let Some(conn) = sessions.get_live(&target_id) {
+                        let store_w = store.clone();
+                        let op_id = rec.operation_id.clone();
+                        let tx_id = rec.transfer_id.clone();
+                        let peer_s = target_id.to_string();
+                        let paths_w = canonical_paths;
+                        rt_handle.spawn(async move {
+                            if let Ok(db) = store_w.lock() {
+                                let _ = db.update_local_send_state(&op_id, "transferring");
+                            }
+                            let result = match collect_sources(&paths_w) {
+                                Ok((items, sources)) => {
+                                    let total: u64 = items.iter().map(|i| i.size).sum();
+                                    transfer_wire::send_transfer(&conn, &tx_id, &items, &sources)
+                                        .await
+                                        .map(|()| (total, items.len() as u32))
+                                }
+                                Err(e) => Err(e),
+                            };
+                            if let Ok(db) = store_w.lock() {
+                                match result {
+                                    Ok((bytes, count)) => {
+                                        let _ = db.update_local_send_state(&op_id, "completed");
+                                        let _ = db.record_transfer(&TransferHistoryRecord {
+                                            transfer_id: tx_id,
+                                            peer_id: peer_s,
+                                            direction: "send".into(),
+                                            total_bytes: bytes,
+                                            item_count: count,
+                                            status: "ok".into(),
+                                            error: None,
+                                            completed_at_unix: now_unix(),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = db.update_local_send_state(&op_id, "failed");
+                                        let _ = db.record_transfer(&TransferHistoryRecord {
+                                            transfer_id: tx_id,
+                                            peer_id: peer_s,
+                                            direction: "send".into(),
+                                            total_bytes: 0,
+                                            item_count: 0,
+                                            status: "error".into(),
+                                            error: Some(e.to_string()),
+                                            completed_at_unix: now_unix(),
+                                        });
+                                    }
+                                }
+                            }
+                        });
+                    }
+                    IpcResponse::TransferQueued {
+                        request_id,
+                        operation_id: rec.operation_id,
+                        transfer_id: rec.transfer_id,
+                        revision: rec.revision,
+                        deduplicated: false,
+                    }
+                }
+                Some(LocalSendOpOutcome::Deduplicated(rec)) => IpcResponse::TransferQueued {
+                    request_id,
+                    operation_id: rec.operation_id,
+                    transfer_id: rec.transfer_id,
+                    revision: rec.revision,
+                    deduplicated: true,
+                },
+                Some(LocalSendOpOutcome::Conflict { .. }) => IpcResponse::Error {
+                    message:
+                        "idempotency_conflict: operation_id already bound to a different request"
+                            .into(),
+                },
+                None => IpcResponse::Error {
+                    message: "busy: failed to persist local send operation".into(),
+                },
+            }
+        }
+        IpcRequest::GetTransferByOperation {
+            request_id,
+            operation_id,
+        } => match store
+            .lock()
+            .ok()
+            .and_then(|db| db.get_local_send_operation(&operation_id).ok().flatten())
+        {
+            Some(rec) => IpcResponse::TransferQueued {
+                request_id,
+                operation_id: rec.operation_id,
+                transfer_id: rec.transfer_id,
+                revision: rec.revision,
+                deduplicated: true,
+            },
+            None => IpcResponse::Error {
+                message: "not_found: no operation found for operation_id".into(),
+            },
+        },
+        IpcRequest::ListPendingOffers { request_id } => IpcResponse::PendingOffers {
+            request_id,
+            offers: consent_registry.list_pending(now_unix()),
+        },
+        IpcRequest::ClaimOffer {
+            request_id,
+            offer_id,
+            owner,
+            lease_secs,
+        } => match consent_registry.claim_offer(&offer_id, owner, lease_secs, now_unix()) {
+            Ok(outcome) => IpcResponse::OfferClaimed {
+                request_id,
+                offer_id,
+                claimed: outcome.claimed,
+                owner: outcome.owner,
+                claim_expires_at_unix: outcome.claim_expires_at_unix,
+            },
+            Err(e) => IpcResponse::Error {
+                message: format!("{}: {}", e.code(), e.message()),
+            },
+        },
+        IpcRequest::DecideOffer {
+            request_id,
+            operation_id,
+            offer_id,
+            decision,
+            owner,
+        } => match consent_registry.decide_offer(&offer_id, decision, owner, now_unix()) {
+            Ok(outcome) => IpcResponse::OfferDecided {
+                request_id,
+                operation_id,
+                offer_id,
+                state: outcome.state,
+                already_decided: outcome.already_decided,
+            },
+            Err(e) => IpcResponse::Error {
+                message: format!("{}: {}", e.code(), e.message()),
+            },
+        },
         IpcRequest::Stop => {
             shutdown.notify_waiters();
             IpcResponse::Stopping

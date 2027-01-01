@@ -478,6 +478,66 @@ async fn unified_dispatcher_handles_both_transfer_and_clipboard() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consent_reject_writes_no_file_and_accept_verifies_bytes() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let dst_dir = tempfile::tempdir().unwrap();
+    let src_file = src_dir.path().join("Café Report.txt");
+    let payload = b"consent-gated EasyDrop payload 12345";
+    std::fs::write(&src_file, payload).unwrap();
+    let (items, sources) = collect_sources(std::slice::from_ref(&src_file)).unwrap();
+
+    let id_a = Arc::new(Identity::generate().unwrap());
+    let id_b = Arc::new(Identity::generate().unwrap());
+    let ep_a = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_a.clone()).unwrap();
+    let ep_b = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), id_b.clone()).unwrap();
+    let addr_a = ep_a.local_addr().unwrap();
+
+    let mut policy = PermissionPolicy::default();
+    policy.set(Capability::TransferReceive, PermissionDecision::Prompt);
+
+    let dst_c = dst_dir.path().to_path_buf();
+    let server = tokio::spawn(async move {
+        // Offer 1: explicitly rejected -> must write zero files.
+        let (conn1, _) = ep_a.accept().await.unwrap().unwrap();
+        let rej = receive_incoming(&conn1, &dst_c, &policy, |_offer| false).await;
+        assert!(matches!(rej, Err(ConnectError::Cancelled)));
+
+        // Offer 2: explicitly accepted -> must commit verified exact bytes.
+        let (conn2, _) = ep_a.accept().await.unwrap().unwrap();
+        let acc = receive_incoming(&conn2, &dst_c, &policy, |_offer| true)
+            .await
+            .unwrap();
+        assert!(matches!(
+            acc,
+            IncomingPayload::Transfer { item_count: 1, .. }
+        ));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn2.closed()).await;
+        ep_a.close();
+    });
+
+    let (conn_rej, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    let send_rej = transfer_wire::send_transfer(&conn_rej, "tx-rej-1", &items, &sources).await;
+    assert!(send_rej.is_err());
+    conn_rej.close(0u32.into(), b"done");
+    assert!(!dst_dir.path().join("Café Report.txt").exists());
+
+    let (conn_acc, _) = ep_b.connect(addr_a, Some(&id_a.fingerprint)).await.unwrap();
+    transfer_wire::send_transfer(&conn_acc, "tx-acc-1", &items, &sources)
+        .await
+        .unwrap();
+    conn_acc.close(0u32.into(), b"done");
+    ep_b.wait_idle().await;
+
+    server.await.unwrap();
+    let received = dst_dir.path().join("Café Report.txt");
+    assert_eq!(std::fs::read(&received).unwrap(), payload);
+    assert_eq!(
+        blake3_file(&received).unwrap(),
+        blake3_file(&src_file).unwrap()
+    );
+}
+
 fn now_unix() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
