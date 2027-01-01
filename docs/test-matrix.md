@@ -27,4 +27,8 @@
 | Android → Windows 5 GHz `12.85 MB` MP4 (BBR, `1 MiB`) | Ch 149, `866.7 Mbps` PHY | `646 ms`, first byte `12 ms`, `19.9 MB/s` |
 | Android → Windows 5 GHz `12.85 MB` MP4 (pipelined + zero-copy FD) | Ch 149, `866.7 Mbps` PHY | `705 ms`, first byte `26 ms`, `18.2 MB/s` |
 | Android → Windows 5 GHz `60.86 MB` (pipelined + zero-copy FD) | Ch 149, `866.7 Mbps` PHY | **`1,463 ms`, first byte `27 ms`, `41.6 MB/s` (`332.8 Mbps`)** |
+| Android → Windows 5 GHz `169.00 MB` (`20270101_201407.mp4`, `v0.1.0-41mbps`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal) | `49 MB/s` (`~392 Mbps`) (owner-reported; `169,001,959 B` confirmed on disk) |
+| Android → Windows 5 GHz `169.00 MB` (`20270101_201407 (2).mp4`, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`63.9 MB/s` (`~511.2 Mbps`, `78.6%` of RX PHY)** — **+30.4% (1.30×)** vs `v0.1.0-41mbps` (`169,001,959 B` on disk) |
+| Android → Windows 5 GHz `260.79 MB` (`My_movie_48 (2).mp4`, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`67 MB/s` (`~536 Mbps`, `82.5%` of RX PHY)** (`260,793,827 B` on disk) |
+| Android → Windows 5 GHz batch (`ACTION_SEND_MULTIPLE` / repeated large sends, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`60–65 MB/s` (`~480–520 Mbps`, `74–80%` of RX PHY)** sustained (`0` leftover `.ecpart` files) |
 | Android → Windows `2,787 B` PNG (auto-receive) | 1 tap, 0 prompts | `67 ms`, first byte `21 ms` |
