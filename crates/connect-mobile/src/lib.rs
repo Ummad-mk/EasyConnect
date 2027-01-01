@@ -15,7 +15,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use connect_clipboard::{DEFAULT_CLIPBOARD_TTL_SECS, build_text_event};
-use connect_core::{DeviceId, Visibility, normalize_device_name};
+use connect_core::{
+    Capability, DeviceId, PermissionDecision, Visibility, normalize_device_name,
+};
 use connect_identity::{Identity, PairingInvite, default_keystore};
 #[cfg(unix)]
 use connect_protocol::TransferItem;
@@ -35,8 +37,32 @@ struct ListenerHandle {
     stop: Arc<tokio::sync::Notify>,
 }
 
+struct PendingConfirm {
+    peer_name: String,
+    code: String,
+    tx: std::sync::mpsc::Sender<bool>,
+}
+
+struct PendingOfferUi {
+    transfer_id: String,
+    peer_name: String,
+    item_count: usize,
+    total_bytes: u64,
+    tx: std::sync::mpsc::Sender<bool>,
+}
+
 static LISTENER: OnceLock<Mutex<Option<ListenerHandle>>> = OnceLock::new();
 static SHARED_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+static PENDING_PAIR: OnceLock<Mutex<Option<PendingConfirm>>> = OnceLock::new();
+static PENDING_OFFER: OnceLock<Mutex<Option<PendingOfferUi>>> = OnceLock::new();
+
+fn pending_pair_slot() -> &'static Mutex<Option<PendingConfirm>> {
+    PENDING_PAIR.get_or_init(|| Mutex::new(None))
+}
+
+fn pending_offer_slot() -> &'static Mutex<Option<PendingOfferUi>> {
+    PENDING_OFFER.get_or_init(|| Mutex::new(None))
+}
 
 fn listener_slot() -> &'static Mutex<Option<ListenerHandle>> {
     LISTENER.get_or_init(|| Mutex::new(None))
@@ -253,7 +279,23 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativePairJo
                     &name,
                     &invite,
                     &peer_fp,
-                    |_code, _peer_name| true,
+                    |code, peer_name| {
+                        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+                        if let Ok(mut slot) = pending_pair_slot().lock() {
+                            *slot = Some(PendingConfirm {
+                                peer_name: peer_name.to_string(),
+                                code: code.to_string(),
+                                tx,
+                            });
+                        } else {
+                            return false;
+                        }
+                        let decision = rx.recv_timeout(Duration::from_secs(60)).unwrap_or(false);
+                        if let Ok(mut slot) = pending_pair_slot().lock() {
+                            *slot = None;
+                        }
+                        decision
+                    },
                 )
                 .await?;
                 conn.close(0u32.into(), b"done");
@@ -693,7 +735,39 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeStartL
                     let store_c = store.clone();
                     let sessions_c = sessions.clone();
                     tokio::spawn(async move {
-                        let res = receive_incoming(&conn, &inbox_c, &policy, |_offer| true).await;
+                        let peer_name = store_c
+                            .lock()
+                            .ok()
+                            .and_then(|db| db.get_peer(&peer_id).ok().flatten())
+                            .map(|p| p.name)
+                            .unwrap_or_else(|| peer_id.to_string());
+                        let res = receive_incoming(&conn, &inbox_c, &policy, |offer| {
+                            if policy.decision(Capability::TransferReceive)
+                                == PermissionDecision::Allow
+                            {
+                                return true;
+                            }
+                            let (tx, rx) = std::sync::mpsc::channel::<bool>();
+                            if let Ok(mut slot) = pending_offer_slot().lock() {
+                                *slot = Some(PendingOfferUi {
+                                    transfer_id: offer.transfer_id.clone(),
+                                    peer_name: peer_name.clone(),
+                                    item_count: offer.items.len(),
+                                    total_bytes: offer.total_bytes,
+                                    tx,
+                                });
+                            } else {
+                                return false;
+                            }
+                            let approved = tokio::task::block_in_place(|| {
+                                rx.recv_timeout(Duration::from_secs(60)).unwrap_or(false)
+                            });
+                            if let Ok(mut slot) = pending_offer_slot().lock() {
+                                *slot = None;
+                            }
+                            approved
+                        })
+                        .await;
                         if let Ok(IncomingPayload::Transfer {
                             transfer_id,
                             total_bytes,
@@ -744,4 +818,120 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeStopLi
     {
         prev.stop.notify_waiters();
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativePendingPair(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    #[derive(Serialize)]
+    struct PairPromptDto {
+        peer_name: String,
+        code: String,
+    }
+    let dto = pending_pair_slot()
+        .lock()
+        .ok()
+        .and_then(|g| {
+            g.as_ref().map(|p| PairPromptDto {
+                peer_name: p.peer_name.clone(),
+                code: p.code.clone(),
+            })
+        });
+    match dto {
+        Some(d) => return_json(&mut env, &d),
+        None => env
+            .new_string("")
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeConfirmPair(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    accept: jboolean,
+) -> jboolean {
+    let ok = if let Ok(mut guard) = pending_pair_slot().lock()
+        && let Some(pending) = guard.take()
+    {
+        pending.tx.send(accept != 0).is_ok()
+    } else {
+        false
+    };
+    u8::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativePendingOffer(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+) -> jstring {
+    #[derive(Serialize)]
+    struct OfferPromptDto {
+        transfer_id: String,
+        peer_name: String,
+        item_count: usize,
+        total_bytes: u64,
+    }
+    let dto = pending_offer_slot().lock().ok().and_then(|g| {
+        g.as_ref().map(|o| OfferPromptDto {
+            transfer_id: o.transfer_id.clone(),
+            peer_name: o.peer_name.clone(),
+            item_count: o.item_count,
+            total_bytes: o.total_bytes,
+        })
+    });
+    match dto {
+        Some(d) => return_json(&mut env, &d),
+        None => env
+            .new_string("")
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeDecideOffer(
+    _env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    accept: jboolean,
+) -> jboolean {
+    let ok = if let Ok(mut guard) = pending_offer_slot().lock()
+        && let Some(pending) = guard.take()
+    {
+        pending.tx.send(accept != 0).is_ok()
+    } else {
+        false
+    };
+    u8::from(ok)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSetReceivePermission(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    state_dir: JString<'_>,
+    device_id: JString<'_>,
+    allow: jboolean,
+) -> jboolean {
+    let ok = (|| -> Result<bool, String> {
+        let dir = read_jstring(&mut env, state_dir)?;
+        let dev_s = read_jstring(&mut env, device_id)?;
+        let dev_id = DeviceId::parse(&dev_s).map_err(|e| e.to_string())?;
+        let (_, store, _) = load_state(&dir)?;
+        let decision = if allow != 0 {
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::Prompt
+        };
+        store
+            .set_permission(&dev_id, Capability::TransferReceive, decision)
+            .map_err(|e| e.to_string())?;
+        Ok(true)
+    })()
+    .unwrap_or(false);
+    u8::from(ok)
 }

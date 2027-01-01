@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
@@ -164,6 +165,41 @@ private fun EasyConnectScreen(
     var peers by remember { mutableStateOf<List<PeerItem>>(emptyList()) }
     var pendingTarget by remember { mutableStateOf<PeerItem?>(null) }
     var clipDraft by remember { mutableStateOf("") }
+    var pairingActive by remember { mutableStateOf(false) }
+    var pairPrompt by remember { mutableStateOf<Pair<String, String>?>(null) } // (peerName, code)
+    var offerPrompt by remember { mutableStateOf<Triple<String, Int, Long>?>(null) } // (peerName, count, bytes)
+
+    androidx.compose.runtime.LaunchedEffect(pairingActive) {
+        while (pairingActive) {
+            val raw = NativeBridge.nativePendingPair()
+            if (raw.isNotBlank()) {
+                runCatching { JSONObject(raw) }.getOrNull()?.let {
+                    pairPrompt = it.optString("peer_name") to it.optString("code")
+                }
+            }
+            kotlinx.coroutines.delay(250)
+        }
+        pairPrompt = null
+    }
+
+    androidx.compose.runtime.LaunchedEffect(listenerPort) {
+        while (listenerPort > 0) {
+            val raw = NativeBridge.nativePendingOffer()
+            offerPrompt = if (raw.isNotBlank()) {
+                runCatching { JSONObject(raw) }.getOrNull()?.let {
+                    Triple(
+                        it.optString("peer_name"),
+                        it.optInt("item_count"),
+                        it.optLong("total_bytes"),
+                    )
+                }
+            } else {
+                null
+            }
+            kotlinx.coroutines.delay(500)
+        }
+        offerPrompt = null
+    }
 
     fun refreshPeers() {
         worker.execute {
@@ -260,6 +296,63 @@ private fun EasyConnectScreen(
                 statusText = if (ok) "Ready (mTLS 1.3 · zero backend)" else initJson.optString("error")
             }
         }
+    }
+
+    pairPrompt?.let { (peerName, code) ->
+        AlertDialog(
+            onDismissRequest = {
+                NativeBridge.nativeConfirmPair(false)
+                pairPrompt = null
+            },
+            title = { Text("Confirm Pairing Code") },
+            text = {
+                Text("Verify this 6-digit code matches '$peerName':\n\n$code")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    NativeBridge.nativeConfirmPair(true)
+                    pairPrompt = null
+                }) {
+                    Text("Codes match")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    NativeBridge.nativeConfirmPair(false)
+                    pairPrompt = null
+                }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    offerPrompt?.let { (peerName, count, totalBytes) ->
+        val sizeMb = String.format("%.1f MB", totalBytes / 1_000_000.0)
+        AlertDialog(
+            onDismissRequest = {
+                NativeBridge.nativeDecideOffer(false)
+                offerPrompt = null
+            },
+            title = { Text("Incoming from $peerName") },
+            text = { Text("Accept $count item(s) ($sizeMb)?") },
+            confirmButton = {
+                Button(onClick = {
+                    NativeBridge.nativeDecideOffer(true)
+                    offerPrompt = null
+                }) {
+                    Text("Accept")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = {
+                    NativeBridge.nativeDecideOffer(false)
+                    offerPrompt = null
+                }) {
+                    Text("Decline")
+                }
+            },
+        )
     }
 
     Scaffold { padding ->
@@ -384,11 +477,13 @@ private fun EasyConnectScreen(
                             enabled = qrInput.trim().startsWith("{"),
                             onClick = {
                                 val payload = qrInput.trim()
-                                statusText = "Pairing over mTLS 1.3..."
+                                pairingActive = true
+                                statusText = "Connecting over mTLS 1.3..."
                                 worker.execute {
                                     val res = JSONObject(NativeBridge.nativePairJoin(stateDir, payload))
                                     val refreshed = parsePeers(NativeBridge.nativeListPeers(stateDir))
                                     context.mainExecutor.execute {
+                                        pairingActive = false
                                         peers = refreshed
                                         val code = res.optString("code")
                                         statusText = if (res.optBoolean("ok")) {
@@ -459,6 +554,16 @@ private fun EasyConnectScreen(
                                 }
                             }) {
                                 Text("Send Clip")
+                            }
+                            OutlinedButton(onClick = {
+                                worker.execute {
+                                    val ok = NativeBridge.nativeSetReceivePermission(stateDir, peer.deviceId, true)
+                                    context.mainExecutor.execute {
+                                        statusText = if (ok) "Auto-receive enabled for ${peer.name}" else "Failed to update permission"
+                                    }
+                                }
+                            }) {
+                                Text("Auto")
                             }
                             OutlinedButton(onClick = {
                                 worker.execute {

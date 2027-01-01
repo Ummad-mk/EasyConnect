@@ -37,6 +37,11 @@ object NativeBridge {
         text: String,
     ): String
     external fun nativeRevokePeer(stateDir: String, deviceId: String): Boolean
+    external fun nativeSetReceivePermission(stateDir: String, deviceId: String, allow: Boolean): Boolean
+    external fun nativePendingPair(): String
+    external fun nativeConfirmPair(accept: Boolean): Boolean
+    external fun nativePendingOffer(): String
+    external fun nativeDecideOffer(accept: Boolean): Boolean
     external fun nativeStartListener(stateDir: String, inboxDir: String, port: Int): Int
     external fun nativeStopListener()
 }
