@@ -346,17 +346,20 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSendFi
         Ok(ResultDto {
             ok: true,
             message: format!(
-                "{:.2} MB in {} ms ({:.1} MB/s) | conn={}ms off={}ms 1st={:?}ms rtt={}ms cwnd={}KB lost={} cong={}",
+                "{:.2} MB in {} ms ({:.1} MB/s) | conn={}ms off={}ms 1st={:?}ms rd={}ms net={}ms rtt={}ms cwnd={}KB lost={} cong={} sec=[{}]",
                 t.bytes_sent as f64 / 1_000_000.0,
                 total_ms,
                 mb_per_sec.unwrap_or(0.0),
                 connect_ms,
                 t.offer_ms,
                 t.first_byte_ms,
+                t.read_ms,
+                t.net_wait_ms,
                 t.quic.rtt_ms,
                 t.quic.cwnd_kb,
                 t.quic.lost_packets,
-                t.quic.congestion_events
+                t.quic.congestion_events,
+                transfer_wire::format_per_sec(&t.per_sec_mbps, ",")
             ),
             code: None,
             item_count: Some(1),
@@ -542,7 +545,7 @@ fn send_fd_batch(
     Ok(ResultDto {
         ok: true,
         message: format!(
-            "{} file(s) · {:.2} MB in {} ms ({:.1} MB/s) | conn={}ms off={}ms 1st={:?}ms rtt={}ms cwnd={}KB lost={} cong={}",
+            "{} file(s) · {:.2} MB in {} ms ({:.1} MB/s) | conn={}ms off={}ms 1st={:?}ms rd={}ms net={}ms rtt={}ms cwnd={}KB lost={} cong={} sec=[{}]",
             item_count,
             t.bytes_sent as f64 / 1_000_000.0,
             total_ms,
@@ -550,10 +553,13 @@ fn send_fd_batch(
             connect_ms,
             t.offer_ms,
             t.first_byte_ms,
+            t.read_ms,
+            t.net_wait_ms,
             t.quic.rtt_ms,
             t.quic.cwnd_kb,
             t.quic.lost_packets,
-            t.quic.congestion_events
+            t.quic.congestion_events,
+            transfer_wire::format_per_sec(&t.per_sec_mbps, ",")
         ),
         code: None,
         item_count: Some(item_count),

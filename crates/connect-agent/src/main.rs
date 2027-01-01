@@ -25,7 +25,7 @@ use connect_transfer::collect_sources;
 use connect_transport::discovery::{CandidateTracker, DiscoveryService};
 use connect_transport::{
     IncomingPayload, SessionCoordinator, TransportEndpoint, clipboard_wire, pairing,
-    receive_incoming, transfer_wire,
+    receive_incoming_timed, transfer_wire,
 };
 
 fn default_state_dir() -> PathBuf {
@@ -50,6 +50,50 @@ fn load_state(state_dir: &PathBuf) -> Result<(Identity, Store, String)> {
         .get_setting("device_name")?
         .unwrap_or_else(|| "EasyConnect PC".to_string());
     Ok((identity, store, name))
+}
+
+fn append_perf_csv(
+    state_dir: &std::path::Path,
+    tx_id: &str,
+    bytes: u64,
+    items: usize,
+    t: &transfer_wire::ReceiveTimings,
+    q: transfer_wire::QuicStatsSnapshot,
+) {
+    use std::io::Write;
+    let path = state_dir.join("perf.csv");
+    let needs_header = !path.exists();
+    let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    else {
+        return;
+    };
+    if needs_header {
+        let _ = writeln!(
+            f,
+            "timestamp_unix,direction,transfer_id,bytes,items,total_ms,mb_per_sec,first_read_ms,last_write_ms,recv_wait_ms,disk_ms,verify_ms,publish_ms,rtt_ms,cwnd_kb,lost_packets,congestion_events,per_sec_mbps"
+        );
+    }
+    let mbps = (bytes as f64 / 1_000_000.0) / (t.total_ms.max(1) as f64 / 1000.0);
+    let sec = transfer_wire::format_per_sec(&t.per_sec_mbps, ";");
+    let _ = writeln!(
+        f,
+        "{},receive,{tx_id},{bytes},{items},{},{mbps:.2},{},{},{},{},{},{},{},{},{},{},{sec}",
+        now_unix(),
+        t.total_ms,
+        t.first_read_ms.unwrap_or(0),
+        t.last_write_ms,
+        t.recv_wait_ms,
+        t.disk_ms,
+        t.verify_ms,
+        t.publish_ms,
+        q.rtt_ms,
+        q.cwnd_kb,
+        q.lost_packets,
+        q.congestion_events,
+    );
 }
 
 fn now_unix() -> i64 {
@@ -538,6 +582,7 @@ async fn main() -> Result<()> {
                         let sessions_c = sessions.clone();
                         let clip_c = clipboard_queue.clone();
                         let consent_c = consent_registry.clone();
+                        let perf_dir_c = state_dir.clone();
                         let peer_name = store_c
                             .lock()
                             .ok()
@@ -545,7 +590,7 @@ async fn main() -> Result<()> {
                             .map(|p| p.name)
                             .unwrap_or_else(|| peer_id.to_string());
                         tokio::spawn(async move {
-                            let res = receive_incoming(&conn, &inbox_c, &policy, |offer| {
+                            let res = receive_incoming_timed(&conn, &inbox_c, &policy, |offer| {
                                 if policy.decision(Capability::TransferReceive)
                                     == PermissionDecision::Allow
                                 {
@@ -592,16 +637,40 @@ async fn main() -> Result<()> {
                             })
                             .await;
                             match &res {
-                                Ok(IncomingPayload::Transfer {
-                                    transfer_id: tx,
-                                    total_bytes: bytes,
-                                    item_count: count,
-                                }) => {
+                                Ok((
+                                    IncomingPayload::Transfer {
+                                        transfer_id: tx,
+                                        total_bytes: bytes,
+                                        item_count: count,
+                                    },
+                                    timings_opt,
+                                )) => {
                                     let q = transfer_wire::QuicStatsSnapshot::from_conn(&conn);
-                                    println!(
-                                        "Received {tx}: {bytes} bytes in {count} item(s) [rtt={}ms cwnd={}KB lost={} cong={}]",
-                                        q.rtt_ms, q.cwnd_kb, q.lost_packets, q.congestion_events
-                                    );
+                                    if let Some(t) = timings_opt {
+                                        let mbps = (*bytes as f64 / 1_000_000.0)
+                                            / (t.total_ms.max(1) as f64 / 1000.0);
+                                        let sec =
+                                            transfer_wire::format_per_sec(&t.per_sec_mbps, ";");
+                                        println!(
+                                            "Received {tx}: {:.2} MB in {} ms ({mbps:.1} MB/s) [recv={}ms disk={}ms ver={}ms pub={}ms rtt={}ms cwnd={}KB lost={} cong={} sec=[{sec}]]",
+                                            *bytes as f64 / 1_000_000.0,
+                                            t.total_ms,
+                                            t.recv_wait_ms,
+                                            t.disk_ms,
+                                            t.verify_ms,
+                                            t.publish_ms,
+                                            q.rtt_ms,
+                                            q.cwnd_kb,
+                                            q.lost_packets,
+                                            q.congestion_events,
+                                        );
+                                        append_perf_csv(&perf_dir_c, tx, *bytes, *count, t, q);
+                                    } else {
+                                        println!(
+                                            "Received {tx}: {bytes} bytes in {count} item(s) [rtt={}ms cwnd={}KB lost={} cong={}]",
+                                            q.rtt_ms, q.cwnd_kb, q.lost_packets, q.congestion_events
+                                        );
+                                    }
                                     if let Ok(db) = store_c.lock() {
                                         let _ = db.clear_journal(tx);
                                         let _ = db.record_transfer(&TransferHistoryRecord {
@@ -616,7 +685,7 @@ async fn main() -> Result<()> {
                                         });
                                     }
                                 }
-                                Ok(IncomingPayload::Clipboard(item)) => {
+                                Ok((IncomingPayload::Clipboard(item), _)) => {
                                     if let Ok(mut q) = clip_c.lock()
                                         && q.push(item.clone(), now_unix())
                                     {

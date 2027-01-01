@@ -2,10 +2,13 @@ package com.easysystem.easyconnect
 
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.OpenableColumns
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -223,14 +226,9 @@ private fun EasyConnectScreen(
                 }
                 val res = JSONObject(rawJson)
                 val msg = res.optString("message", "Done")
-                val connMs = res.optLong("connect_ms", -1L)
-                val firstMs = res.optLong("first_byte_ms", -1L)
-                val detail = buildString {
-                    if (connMs >= 0) append(" | conn ${connMs}ms")
-                    if (firstMs >= 0) append(" | first ${firstMs}ms")
-                }
+                val therm = readThermalLabel(context)
                 context.mainExecutor.execute {
-                    statusText = if (res.optBoolean("ok")) "$msg$detail" else "Send failed: $msg"
+                    statusText = if (res.optBoolean("ok")) "$msg | $therm" else "Send failed: $msg"
                     onClearShared()
                 }
             } finally {
@@ -531,3 +529,25 @@ private fun copyUriToCache(context: Context, uri: Uri): File? = runCatching {
     } ?: return null
     outFile
 }.getOrNull()
+
+private fun readThermalLabel(context: Context): String = runCatching {
+    val thermal = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        when (pm?.currentThermalStatus) {
+            PowerManager.THERMAL_STATUS_NONE -> "none"
+            PowerManager.THERMAL_STATUS_LIGHT -> "light"
+            PowerManager.THERMAL_STATUS_MODERATE -> "mod"
+            PowerManager.THERMAL_STATUS_SEVERE -> "severe"
+            PowerManager.THERMAL_STATUS_CRITICAL -> "crit"
+            PowerManager.THERMAL_STATUS_EMERGENCY -> "emerg"
+            PowerManager.THERMAL_STATUS_SHUTDOWN -> "shut"
+            else -> "unk"
+        }
+    } else {
+        "n/a"
+    }
+    val batt = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+    val tenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
+    val temp = if (tenths >= 0) "${tenths / 10.0}C" else "n/a"
+    "therm=$thermal temp=$temp"
+}.getOrDefault("therm=err temp=n/a")
