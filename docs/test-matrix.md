@@ -31,7 +31,8 @@
 | Android → Windows 5 GHz `169.00 MB` (`20270101_201407 (2).mp4`, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`63.9 MB/s` (`~511.2 Mbps`, `78.6%` of RX PHY)** — **+30.4% (1.30×)** vs `v0.1.0-41mbps` (`169,001,959 B` on disk) |
 | Android → Windows 5 GHz `260.79 MB` (`My_movie_48 (2).mp4`, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`67 MB/s` (`~536 Mbps`, `82.5%` of RX PHY)** (`260,793,827 B` on disk) |
 | Android → Windows 5 GHz batch (`ACTION_SEND_MULTIPLE` / repeated large sends, `exp/speed-3x`) | Phone hotspot (direct 5 GHz Ch 149, 802.11ac, RX `650` / TX `866.7 Mbps` PHY, `83%` signal), inline BLAKE3 + pool | **`60–65 MB/s` (`~480–520 Mbps`, `74–80%` of RX PHY)** sustained (`0` leftover `.ecpart` files) |
-| Android → Windows 5 GHz `260.79 MB` (`My_movie_48 (4).mp4`, `v0.2.0-67mbps`) | Phone hotspot (still `802.11ac`, RX/TX `866.7 Mbps` PHY, `93%` signal — SoftAP stayed on Wi-Fi 5) | **`70 MB/s` (`~560 Mbps`, `64.6%` of RX PHY)** (`260,793,827 B` on disk, owner-reported) |
+| Android → Windows 5 GHz `260.79 MB` (`My_movie_48 (4).mp4`, `v0.2.0-67mbps`) | Phone hotspot (still `802.11ac`, RX/TX `866.7 Mbps` PHY, `93%` signal — SoftAP stayed on Wi-Fi 5) | `70 MB/s` (`~560 Mbps`, `64.6%` of RX PHY) (`260,793,827 B` on disk, owner-reported) |
+| Android → Windows 5 GHz peak (`exp/speed-120mbps`, `4 MiB` UDP buffers) | Phone hotspot (`802.11ac` Ch 149, RX/TX `866.7 Mbps` PHY, `93%` signal) | **`77 MB/s` (`~616 Mbps`, `71.1%` of RX PHY)** — **+10% vs `70 MB/s`**, **+57% vs `49 MB/s`** (owner-reported peak) |
 | Android → Windows `2,787 B` PNG (auto-receive) | 1 tap, 0 prompts | `67 ms`, first byte `21 ms` |
 
 ## Loopback Transport Benchmarks (`exp/speed-120mbps`, Release, Windows)
