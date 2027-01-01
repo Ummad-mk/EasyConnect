@@ -378,6 +378,10 @@ async fn main() -> Result<()> {
             };
             let no_mdns = args.iter().any(|a| a == "--no-mdns");
 
+            #[cfg(target_os = "windows")]
+            let _guard = connect_ipc::win_pipe::acquire_single_instance("agent")?
+                .context("another EasyConnect agent instance is already running")?;
+
             let (identity, store, name) = load_state(&state_dir)?;
             let identity = Arc::new(identity);
             let dev_id = identity.device_id.to_string();
@@ -429,10 +433,6 @@ async fn main() -> Result<()> {
                 initial_vis,
                 discovery.is_some()
             );
-
-            #[cfg(target_os = "windows")]
-            let _guard = connect_ipc::win_pipe::acquire_single_instance("agent")?
-                .context("another EasyConnect agent instance is already running")?;
 
             #[cfg(target_os = "windows")]
             {
