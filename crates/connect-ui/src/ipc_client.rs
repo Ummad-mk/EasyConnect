@@ -3,7 +3,7 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use connect_core::{Capability, PermissionDecision};
+use connect_core::{Capability, PermissionDecision, Visibility};
 use connect_ipc::{ConsentDecision, IpcRequest, IpcResponse, SurfaceOwner};
 
 use crate::model::AgentSnapshot;
@@ -114,6 +114,10 @@ pub fn set_receive_permission(device_id: String, allow: bool) -> Result<IpcRespo
 
 pub fn revoke_peer(device_id: String) -> Result<IpcResponse, String> {
     request(&IpcRequest::Revoke { device_id })
+}
+
+pub fn set_visibility(visibility: Visibility) -> Result<IpcResponse, String> {
+    request(&IpcRequest::SetVisibility { visibility })
 }
 
 /// Spawn sibling `easyconnect-agent.exe listen` detached when the user clicks Start Agent.

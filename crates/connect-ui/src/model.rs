@@ -1,5 +1,5 @@
-//! Shared UX-01 presentation models and stale-event guard for EasyConnect UI.
-//! Pure data structures (no GPU or I/O) so they can be unit-tested independently.
+//! Shared UX-01 presentation models, 7-day rolling Activity filters (Q04),
+//! single-recipient auto-selection (Q05), and stale-event guard.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -7,11 +7,16 @@ use std::path::PathBuf;
 use connect_core::{DeviceOs, PeerSummary};
 use connect_ipc::{PendingOfferDto, TransferHistoryItem, TransferStateDto};
 
+/// Rolling 7-day history retention (Q04 / §6.3). Active/recovery jobs are NEVER purged by this.
+pub const HISTORY_RETENTION_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Q04: Five persistent navigation destinations (no duplicate Sent / Received tabs).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NavTab {
     #[default]
     Send,
     Activity,
+    ActiveTransfers,
     Devices,
     Settings,
 }
@@ -20,6 +25,7 @@ impl NavTab {
     pub const ALL: &'static [NavTab] = &[
         NavTab::Send,
         NavTab::Activity,
+        NavTab::ActiveTransfers,
         NavTab::Devices,
         NavTab::Settings,
     ];
@@ -28,9 +34,101 @@ impl NavTab {
         match self {
             NavTab::Send => "Send",
             NavTab::Activity => "Activity",
+            NavTab::ActiveTransfers => "Active Transfers",
             NavTab::Devices => "Devices",
             NavTab::Settings => "Settings",
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityDirectionFilter {
+    #[default]
+    All,
+    Sent,
+    Received,
+}
+
+impl ActivityDirectionFilter {
+    pub const ALL: &'static [ActivityDirectionFilter] = &[
+        ActivityDirectionFilter::All,
+        ActivityDirectionFilter::Sent,
+        ActivityDirectionFilter::Received,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ActivityDirectionFilter::All => "All",
+            ActivityDirectionFilter::Sent => "Sent",
+            ActivityDirectionFilter::Received => "Received",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityTimeFilter {
+    #[default]
+    Last7Days,
+    Today,
+    Last3Days,
+}
+
+impl ActivityTimeFilter {
+    pub const ALL: &'static [ActivityTimeFilter] = &[
+        ActivityTimeFilter::Last7Days,
+        ActivityTimeFilter::Today,
+        ActivityTimeFilter::Last3Days,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            ActivityTimeFilter::Last7Days => "Last 7 days",
+            ActivityTimeFilter::Today => "Today",
+            ActivityTimeFilter::Last3Days => "Last 3 days",
+        }
+    }
+
+    pub const fn window_secs(self) -> i64 {
+        match self {
+            ActivityTimeFilter::Last7Days => HISTORY_RETENTION_SECS,
+            ActivityTimeFilter::Today => 24 * 60 * 60,
+            ActivityTimeFilter::Last3Days => 3 * 24 * 60 * 60,
+        }
+    }
+}
+
+/// Filter history entries by rolling 7-day retention, direction, and time window.
+pub fn filter_history(
+    items: &[TransferHistoryItem],
+    now_unix: i64,
+    dir: ActivityDirectionFilter,
+    time: ActivityTimeFilter,
+) -> Vec<TransferHistoryItem> {
+    let retention_cutoff = now_unix.saturating_sub(HISTORY_RETENTION_SECS);
+    let window_cutoff = now_unix.saturating_sub(time.window_secs());
+    let cutoff = retention_cutoff.max(window_cutoff);
+    items
+        .iter()
+        .filter(|it| it.completed_at_unix >= cutoff)
+        .filter(|it| match dir {
+            ActivityDirectionFilter::All => true,
+            ActivityDirectionFilter::Sent => it.direction.eq_ignore_ascii_case("send"),
+            ActivityDirectionFilter::Received => it.direction.eq_ignore_ascii_case("receive"),
+        })
+        .cloned()
+        .collect()
+}
+
+/// Q05: Automatically select the peer when EXACTLY ONE eligible trusted connected peer exists.
+pub fn single_eligible_peer(peers: &[PeerSummary]) -> Option<&PeerSummary> {
+    let eligible: Vec<&PeerSummary> = peers
+        .iter()
+        .filter(|p| p.trusted && (p.online || p.last_addr.is_some()))
+        .collect();
+    if eligible.len() == 1 {
+        Some(eligible[0])
+    } else {
+        None
     }
 }
 
@@ -77,7 +175,7 @@ impl SelectedSummary {
         for p in &paths {
             match std::fs::metadata(p) {
                 Ok(m) if m.is_file() => total = total.saturating_add(m.len()),
-                Ok(_) => known = false, // directory size computed in background on send
+                Ok(_) => known = false,
                 Err(_) => known = false,
             }
         }
@@ -132,9 +230,8 @@ impl TransferTracker {
         v
     }
 
-    #[cfg(test)]
-    pub fn has_non_terminal(&self) -> bool {
-        self.rows.values().any(|r| !is_terminal(&r.state))
+    pub fn count(&self) -> usize {
+        self.rows.values().filter(|r| !is_terminal(&r.state)).count()
     }
 }
 
@@ -211,7 +308,6 @@ mod tests {
             revision: 2,
             error: None,
         }));
-        // Stale revision dropped.
         assert!(!t.apply(ActiveTransferRow {
             transfer_id: "tx-1".into(),
             operation_id: "op-1".into(),
@@ -223,7 +319,6 @@ mod tests {
             revision: 1,
             error: None,
         }));
-        // Terminal transition accepted.
         assert!(t.apply(ActiveTransferRow {
             transfer_id: "tx-1".into(),
             operation_id: "op-1".into(),
@@ -235,7 +330,6 @@ mod tests {
             revision: 3,
             error: None,
         }));
-        // Post-terminal update rejected.
         assert!(!t.apply(ActiveTransferRow {
             transfer_id: "tx-1".into(),
             operation_id: "op-1".into(),
@@ -247,6 +341,73 @@ mod tests {
             revision: 4,
             error: Some("late".into()),
         }));
-        assert!(!t.has_non_terminal());
+        assert_eq!(t.count(), 0);
+    }
+
+    #[test]
+    fn activity_filter_enforces_seven_day_retention_and_direction() {
+        let now = 10_000_000i64;
+        let items = vec![
+            TransferHistoryItem {
+                transfer_id: "old".into(),
+                peer_id: "p1".into(),
+                direction: "send".into(),
+                total_bytes: 100,
+                item_count: 1,
+                status: "ok".into(),
+                error: None,
+                completed_at_unix: now - HISTORY_RETENTION_SECS - 10,
+            },
+            TransferHistoryItem {
+                transfer_id: "recent-send".into(),
+                peer_id: "p1".into(),
+                direction: "send".into(),
+                total_bytes: 200,
+                item_count: 1,
+                status: "ok".into(),
+                error: None,
+                completed_at_unix: now - 3600,
+            },
+            TransferHistoryItem {
+                transfer_id: "recent-recv".into(),
+                peer_id: "p1".into(),
+                direction: "receive".into(),
+                total_bytes: 300,
+                item_count: 1,
+                status: "ok".into(),
+                error: None,
+                completed_at_unix: now - 2 * 86_400,
+            },
+        ];
+        assert_eq!(
+            filter_history(
+                &items,
+                now,
+                ActivityDirectionFilter::All,
+                ActivityTimeFilter::Last7Days
+            )
+            .len(),
+            2
+        );
+        assert_eq!(
+            filter_history(
+                &items,
+                now,
+                ActivityDirectionFilter::Sent,
+                ActivityTimeFilter::Today
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            filter_history(
+                &items,
+                now,
+                ActivityDirectionFilter::Received,
+                ActivityTimeFilter::Today
+            )
+            .len(),
+            0
+        );
     }
 }

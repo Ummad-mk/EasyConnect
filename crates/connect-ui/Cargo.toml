@@ -17,6 +17,7 @@ connect-core.workspace = true
 connect-ipc.workspace = true
 connect-theme.workspace = true
 gpui-kit.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
 rfd.workspace = true
 serde.workspace = true
 serde_json.workspace = true
