@@ -7,7 +7,7 @@ mod remote_service;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use connect_clipboard::{DEFAULT_CLIPBOARD_TTL_SECS, PendingClipboardQueue, build_text_event};
@@ -22,7 +22,7 @@ use connect_ipc::{
 use connect_storage::{LocalSendOpOutcome, LocalSendOpRecord, Store, TransferHistoryRecord};
 use connect_theme::{Palette, ThemePref};
 use connect_transfer::collect_sources;
-use connect_transport::discovery::DiscoveryService;
+use connect_transport::discovery::{CandidateTracker, DiscoveryService};
 use connect_transport::{
     IncomingPayload, SessionCoordinator, TransportEndpoint, clipboard_wire, pairing,
     receive_incoming, transfer_wire,
@@ -387,6 +387,8 @@ async fn main() -> Result<()> {
             let visibility = Arc::new(Mutex::new(initial_vis));
             let remote_service = Arc::new(Mutex::new(remote_service::RemoteService::new()));
             let consent_registry = Arc::new(consent::PendingOfferRegistry::new());
+            let candidates = Arc::new(Mutex::new(CandidateTracker::default()));
+            let queue_wake = Arc::new(tokio::sync::Notify::new());
             let shutdown = Arc::new(tokio::sync::Notify::new());
 
             let ep = TransportEndpoint::bind(bind_addr, identity.clone())?;
@@ -397,11 +399,21 @@ async fn main() -> Result<()> {
                 None
             } else {
                 match DiscoveryService::start() {
-                    Ok((mut svc, _rx)) => {
+                    Ok((mut svc, mut rx)) => {
                         let hint = &dev_id[..dev_id.len().min(12)];
                         if let Err(e) = svc.advertise(hint, port, initial_vis) {
                             tracing::warn!("mDNS advertise skipped: {e}");
                         }
+                        let cands_c = candidates.clone();
+                        let wake_c = queue_wake.clone();
+                        tokio::spawn(async move {
+                            while let Some(ev) = rx.recv().await {
+                                if let Ok(mut tracker) = cands_c.lock() {
+                                    tracker.apply(ev, Instant::now());
+                                }
+                                wake_c.notify_one();
+                            }
+                        });
                         Some(Arc::new(Mutex::new(svc)))
                     }
                     Err(e) => {
@@ -434,6 +446,8 @@ async fn main() -> Result<()> {
                 let rt_handle = tokio::runtime::Handle::current();
                 let vis_c = visibility.clone();
                 let disc_c = discovery.clone();
+                let cands_c = candidates.clone();
+                let wake_c = queue_wake.clone();
                 let remote_c = remote_service.clone();
                 let consent_c = consent_registry.clone();
                 let shutdown_c = shutdown.clone();
@@ -455,6 +469,8 @@ async fn main() -> Result<()> {
                                 &rt_handle,
                                 &vis_c,
                                 &disc_c,
+                                &cands_c,
+                                &wake_c,
                                 &hint_c,
                                 &remote_c,
                                 &consent_c,
@@ -462,6 +478,29 @@ async fn main() -> Result<()> {
                             )
                         });
                     })?;
+            }
+
+            // Background worker that drains durable queued `SendLocalFiles` jobs whenever
+            // a peer appears over mDNS, reconnects, or the user enqueues a new offline send.
+            {
+                let store_w = store.clone();
+                let sessions_w = sessions.clone();
+                let cands_w = candidates.clone();
+                let id_w = identity.clone();
+                let wake_w = queue_wake.clone();
+                let stop_w = shutdown.clone();
+                tokio::spawn(async move {
+                    let mut tick = tokio::time::interval(Duration::from_secs(10));
+                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            _ = stop_w.notified() => break,
+                            _ = wake_w.notified() => {}
+                            _ = tick.tick() => {}
+                        }
+                        drain_offline_queue(&store_w, &sessions_w, &cands_w, &id_w).await;
+                    }
+                });
             }
 
             loop {
@@ -488,10 +527,12 @@ async fn main() -> Result<()> {
                                 conn.close(2u32.into(), b"untrusted peer");
                                 continue;
                             }
+                            let _ = db.update_peer_endpoint(&peer_id, &conn.remote_address().to_string());
                             db.get_policy(&peer_id).unwrap_or_default()
                         };
 
                         sessions.register(peer_id.clone(), conn.clone());
+                        queue_wake.notify_one();
                         let inbox_c = inbox.clone();
                         let store_c = store.clone();
                         let sessions_c = sessions.clone();
@@ -669,6 +710,8 @@ fn handle_ipc(
     rt_handle: &tokio::runtime::Handle,
     visibility: &Arc<Mutex<Visibility>>,
     discovery: &Option<Arc<Mutex<DiscoveryService>>>,
+    candidates: &Arc<Mutex<CandidateTracker>>,
+    queue_wake: &Arc<tokio::sync::Notify>,
     mdns_hint: &str,
     remote_service: &Arc<Mutex<remote_service::RemoteService>>,
     consent_registry: &Arc<consent::PendingOfferRegistry>,
@@ -702,19 +745,28 @@ fn handle_ipc(
             }
         }
         IpcRequest::ListPeers => {
+            let now = Instant::now();
             let peers = store
                 .lock()
                 .ok()
                 .and_then(|db| db.list_trusted_peers().ok())
                 .unwrap_or_default()
                 .into_iter()
-                .map(|p| PeerSummary {
-                    online: !p.revoked && sessions.is_online(&p.device_id),
-                    trusted: !p.revoked,
-                    id: p.device_id,
-                    name: p.name,
-                    os: p.os,
-                    last_seen_unix: p.last_seen_unix,
+                .map(|p| {
+                    let discovered_addr = candidates.lock().ok().and_then(|mut t| {
+                        t.candidates_for_device(p.device_id.as_str(), now)
+                            .first()
+                            .map(ToString::to_string)
+                    });
+                    PeerSummary {
+                        online: !p.revoked && sessions.is_online(&p.device_id),
+                        trusted: !p.revoked,
+                        last_addr: p.last_addr.or(discovered_addr),
+                        id: p.device_id,
+                        name: p.name,
+                        os: p.os,
+                        last_seen_unix: p.last_seen_unix,
+                    }
                 })
                 .collect();
             IpcResponse::Peers { peers }
@@ -1194,6 +1246,14 @@ fn handle_ipc(
                 .and_then(|db| db.create_or_get_local_send_operation(&record).ok());
             match outcome {
                 Some(LocalSendOpOutcome::Created(rec)) => {
+                    // Persist source paths so the offline worker can send when the peer returns.
+                    let raw_paths: Vec<String> = canonical_paths
+                        .iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    if let Ok(db) = store.lock() {
+                        let _ = db.save_local_send_sources(&rec.operation_id, &raw_paths);
+                    }
                     if let Some(conn) = sessions.get_live(&target_id) {
                         let store_w = store.clone();
                         let op_id = rec.operation_id.clone();
@@ -1201,49 +1261,11 @@ fn handle_ipc(
                         let peer_s = target_id.to_string();
                         let paths_w = canonical_paths;
                         rt_handle.spawn(async move {
-                            if let Ok(db) = store_w.lock() {
-                                let _ = db.update_local_send_state(&op_id, "transferring");
-                            }
-                            let result = match collect_sources(&paths_w) {
-                                Ok((items, sources)) => {
-                                    let total: u64 = items.iter().map(|i| i.size).sum();
-                                    transfer_wire::send_transfer(&conn, &tx_id, &items, &sources)
-                                        .await
-                                        .map(|()| (total, items.len() as u32))
-                                }
-                                Err(e) => Err(e),
-                            };
-                            if let Ok(db) = store_w.lock() {
-                                match result {
-                                    Ok((bytes, count)) => {
-                                        let _ = db.update_local_send_state(&op_id, "completed");
-                                        let _ = db.record_transfer(&TransferHistoryRecord {
-                                            transfer_id: tx_id,
-                                            peer_id: peer_s,
-                                            direction: "send".into(),
-                                            total_bytes: bytes,
-                                            item_count: count,
-                                            status: "ok".into(),
-                                            error: None,
-                                            completed_at_unix: now_unix(),
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = db.update_local_send_state(&op_id, "failed");
-                                        let _ = db.record_transfer(&TransferHistoryRecord {
-                                            transfer_id: tx_id,
-                                            peer_id: peer_s,
-                                            direction: "send".into(),
-                                            total_bytes: 0,
-                                            item_count: 0,
-                                            status: "error".into(),
-                                            error: Some(e.to_string()),
-                                            completed_at_unix: now_unix(),
-                                        });
-                                    }
-                                }
-                            }
+                            execute_local_send_job(store_w, conn, op_id, tx_id, peer_s, paths_w)
+                                .await;
                         });
+                    } else {
+                        queue_wake.notify_one();
                     }
                     IpcResponse::TransferQueued {
                         request_id,
@@ -1332,6 +1354,152 @@ fn handle_ipc(
             shutdown.notify_waiters();
             IpcResponse::Stopping
         }
+    }
+}
+
+async fn execute_local_send_job(
+    store: Arc<Mutex<Store>>,
+    conn: connect_transport::Connection,
+    op_id: String,
+    tx_id: String,
+    peer_s: String,
+    paths_w: Vec<PathBuf>,
+) {
+    if let Ok(db) = store.lock() {
+        let _ = db.update_local_send_state(&op_id, "transferring");
+    }
+    let result = match collect_sources(&paths_w) {
+        Ok((items, sources)) => {
+            let total: u64 = items.iter().map(|i| i.size).sum();
+            transfer_wire::send_transfer_timed(&conn, &tx_id, &items, &sources)
+                .await
+                .map(|_| (total, items.len() as u32))
+        }
+        Err(e) => Err(e),
+    };
+    if let Ok(db) = store.lock() {
+        match result {
+            Ok((bytes, count)) => {
+                let _ = db.update_local_send_state(&op_id, "completed");
+                let _ = db.record_transfer(&TransferHistoryRecord {
+                    transfer_id: tx_id,
+                    peer_id: peer_s,
+                    direction: "send".into(),
+                    total_bytes: bytes,
+                    item_count: count,
+                    status: "ok".into(),
+                    error: None,
+                    completed_at_unix: now_unix(),
+                });
+            }
+            Err(e) => {
+                let _ = db.update_local_send_state(&op_id, "failed");
+                let _ = db.record_transfer(&TransferHistoryRecord {
+                    transfer_id: tx_id,
+                    peer_id: peer_s,
+                    direction: "send".into(),
+                    total_bytes: 0,
+                    item_count: 0,
+                    status: "error".into(),
+                    error: Some(e.to_string()),
+                    completed_at_unix: now_unix(),
+                });
+            }
+        }
+    }
+}
+
+async fn drain_offline_queue(
+    store: &Arc<Mutex<Store>>,
+    sessions: &Arc<SessionCoordinator>,
+    candidates: &Arc<Mutex<CandidateTracker>>,
+    identity: &Arc<Identity>,
+) {
+    let queued = store
+        .lock()
+        .ok()
+        .and_then(|db| db.list_queued_local_sends().ok())
+        .unwrap_or_default();
+    if queued.is_empty() {
+        return;
+    }
+
+    for (rec, raw_paths) in queued {
+        let Ok(target_id) = DeviceId::parse(&rec.device_id) else {
+            continue;
+        };
+        // Re-check trust and transfer_send permission at the point of use.
+        let peer_opt = store.lock().ok().and_then(|db| {
+            let peer = db.get_peer(&target_id).ok().flatten()?;
+            if peer.revoked {
+                return None;
+            }
+            let allowed = db
+                .get_policy(&target_id)
+                .ok()
+                .is_some_and(|p| p.is_permitted(Capability::TransferSend));
+            allowed.then_some(peer)
+        });
+        let Some(peer) = peer_opt else {
+            if let Ok(db) = store.lock() {
+                let _ = db.update_local_send_state(&rec.operation_id, "denied");
+            }
+            continue;
+        };
+
+        let paths: Vec<PathBuf> = raw_paths.into_iter().map(PathBuf::from).collect();
+        if let Some(conn) = sessions.get_live(&target_id) {
+            execute_local_send_job(
+                store.clone(),
+                conn,
+                rec.operation_id,
+                rec.transfer_id,
+                rec.device_id,
+                paths,
+            )
+            .await;
+            continue;
+        }
+
+        // Build candidate list: live mDNS candidates first, then last authenticated endpoint.
+        let mut dial_addrs: Vec<SocketAddr> = candidates
+            .lock()
+            .ok()
+            .map(|mut t| t.candidates_for_device(target_id.as_str(), Instant::now()))
+            .unwrap_or_default();
+        if let Some(last) = peer.last_addr.as_deref()
+            && let Ok(parsed) = last.parse::<SocketAddr>()
+            && !dial_addrs.contains(&parsed)
+        {
+            dial_addrs.push(parsed);
+        }
+        if dial_addrs.is_empty() {
+            continue;
+        }
+
+        let Ok(ep) = TransportEndpoint::bind("0.0.0.0:0".parse().unwrap(), identity.clone()) else {
+            continue;
+        };
+        for addr in dial_addrs {
+            if let Ok((conn, _)) = ep.connect(addr, Some(&peer.fingerprint)).await {
+                if let Ok(db) = store.lock() {
+                    let _ = db.update_peer_endpoint(&target_id, &addr.to_string());
+                }
+                execute_local_send_job(
+                    store.clone(),
+                    conn.clone(),
+                    rec.operation_id,
+                    rec.transfer_id,
+                    rec.device_id,
+                    paths,
+                )
+                .await;
+                conn.close(0u32.into(), b"done");
+                ep.wait_idle().await;
+                break;
+            }
+        }
+        ep.close();
     }
 }
 
