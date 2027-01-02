@@ -33,6 +33,7 @@ internal fun EasyClipSync(peer: PeerItem?, stateDir: String, report: (String) ->
             val address = destination.lastAddr?.takeIf { it.isNotBlank() } ?: return
             if (!view.hasWindowFocus() || Build.VERSION.SDK_INT < 26) return
             val description = manager.primaryClipDescription ?: return
+            if (description.label?.toString() == "EasyConnect received") return
             val timestamp = description.timestamp
             if (timestamp <= prefs.getLong("easyclipSince", Long.MAX_VALUE) ||
                 timestamp < System.currentTimeMillis() - 300_000 ||

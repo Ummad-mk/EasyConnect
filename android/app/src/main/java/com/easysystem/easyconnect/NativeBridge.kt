@@ -40,7 +40,15 @@ object NativeBridge {
         text: String,
     ): String
     external fun nativeRevokePeer(stateDir: String, deviceId: String): Boolean
-    external fun nativeSetReceivePermission(stateDir: String, deviceId: String, allow: Boolean): Boolean
+    external fun nativeSetReceivePermission(stateDir: String, deviceId: String, allow: Boolean, clipboard: Boolean = false): Boolean
+    external fun nativeEnableClipboard(enabled: Boolean)
+    external fun nativeIncomingText(consumeId: String): String
+    fun pendingText(): Pair<String, String>? {
+        val raw = nativeIncomingText("")
+        if (!raw.startsWith("[")) return null
+        val fields = org.json.JSONArray(raw)
+        return fields.getString(0) to fields.getString(1)
+    }
     external fun nativePendingPair(): String
     external fun nativeConfirmPair(accept: Boolean): Boolean
     external fun nativeReceivedGeneration(): Long

@@ -50,6 +50,44 @@ struct PendingOfferUi {
     tx: std::sync::mpsc::Sender<bool>,
 }
 
+static CLIPBOARD_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static INCOMING_TEXT: Mutex<Option<connect_clipboard::PendingClipboardItem>> = Mutex::new(None);
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeEnableClipboard(
+    _: JNIEnv<'_>,
+    _: JClass<'_>,
+    enabled: jboolean,
+) {
+    CLIPBOARD_ENABLED.store(enabled != 0, std::sync::atomic::Ordering::Release);
+    if enabled == 0
+        && let Ok(mut slot) = INCOMING_TEXT.lock()
+    {
+        *slot = None;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeIncomingText(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    dismiss: JString<'_>,
+) -> jstring {
+    let id = read_jstring(&mut env, dismiss).unwrap_or_default();
+    if let Ok(mut slot) = INCOMING_TEXT.lock()
+        && let Some(item) = slot.as_ref()
+    {
+        if item.is_expired(connect_clipboard::now_unix()) {
+            *slot = None;
+        } else if id.is_empty() {
+            return return_json(&mut env, &(&item.event_id, &item.origin_device));
+        } else if id == item.event_id {
+            return return_json(&mut env, &slot.take());
+        }
+    }
+    return_json(&mut env, &())
+}
+
 static ROUTES: std::sync::LazyLock<Mutex<connect_transport::discovery::CandidateTracker>> =
     std::sync::LazyLock::new(Default::default);
 
@@ -132,6 +170,7 @@ struct PeerDto {
     trusted: bool,
     last_addr: Option<String>,
     always_receive: bool,
+    receive_text: bool,
     last_seen_unix: Option<i64>,
 }
 
@@ -283,6 +322,10 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeListPe
             name: p.name,
             os: format!("{:?}", p.os).to_lowercase(),
             trusted: true,
+            receive_text: state
+                .as_ref()
+                .and_then(|(_, store, _)| store.get_policy(&p.device_id).ok())
+                .is_some_and(|policy| policy.is_permitted(Capability::ClipboardReceive)),
             always_receive: state
                 .as_ref()
                 .and_then(|(_, store, _)| store.get_policy(&p.device_id).ok())
@@ -954,7 +997,11 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeStartL
                             continue;
                         }
                         // The sender uses a temporary source port, not its listening address.
-                        db.get_policy(&peer_id).unwrap_or_default()
+                        let mut policy = db.get_policy(&peer_id).unwrap_or_default();
+                        if !CLIPBOARD_ENABLED.load(std::sync::atomic::Ordering::Acquire) {
+                            policy.set(Capability::ClipboardReceive, PermissionDecision::Deny);
+                        }
+                        policy
                     };
                     sessions.register(peer_id.clone(), conn.clone());
                     let inbox_c = inbox.clone();
@@ -1003,6 +1050,13 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeStartL
                             approved
                         })
                         .await;
+                        if let Ok(IncomingPayload::Clipboard(item)) = &res
+                            && item.origin_device == peer_id
+                            && let Ok(mut slot) = INCOMING_TEXT.lock()
+                            && CLIPBOARD_ENABLED.load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            *slot = Some(item.clone());
+                        }
                         if matches!(res, Ok(IncomingPayload::Transfer { .. })) {
                             RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Release);
                         }
@@ -1166,6 +1220,7 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSetRec
     state_dir: JString<'_>,
     device_id: JString<'_>,
     allow: jboolean,
+    clipboard: jboolean,
 ) -> jboolean {
     let ok = (|| -> Result<bool, String> {
         let dir = read_jstring(&mut env, state_dir)?;
@@ -1174,11 +1229,21 @@ pub extern "system" fn Java_com_easysystem_easyconnect_NativeBridge_nativeSetRec
         let (_, store, _) = load_state(&dir)?;
         let decision = if allow != 0 {
             PermissionDecision::Allow
+        } else if clipboard != 0 {
+            PermissionDecision::Deny
         } else {
             PermissionDecision::Prompt
         };
         store
-            .set_permission(&dev_id, Capability::TransferReceive, decision)
+            .set_permission(
+                &dev_id,
+                if clipboard != 0 {
+                    Capability::ClipboardReceive
+                } else {
+                    Capability::TransferReceive
+                },
+                decision,
+            )
             .map_err(|e| e.to_string())?;
         Ok(true)
     })()

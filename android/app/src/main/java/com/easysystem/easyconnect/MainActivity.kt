@@ -104,6 +104,7 @@ data class PeerItem(
     val os: String,
     val lastAddr: String?,
     val alwaysReceive: Boolean,
+    val receiveText: Boolean,
 )
 
 private object EcPalette {
@@ -251,8 +252,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        stopService(Intent(this, SharingService::class.java))
-        NativeBridge.nativeStopListener()
         setMulticastLock(false)
         worker.shutdown()
     }
@@ -278,7 +277,7 @@ private fun EasyConnectScreen(
     val prefs = remember { context.getSharedPreferences("easyconnect_ui", Context.MODE_PRIVATE) }
     fun save(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
     var receive by remember { mutableStateOf(prefs.getBoolean("receive", true)) }
-    var background by remember { mutableStateOf(prefs.getBoolean("background", true)) }
+    var background by remember { mutableStateOf(prefs.getBoolean("background", false)) }
     var performance by remember { mutableStateOf(prefs.getBoolean("fast", true)) }
     var internal by remember { mutableStateOf(prefs.getBoolean("internal", false)) }
     var alerts by remember { mutableStateOf(prefs.getBoolean("alerts", true)) }
@@ -323,38 +322,6 @@ private fun EasyConnectScreen(
         val enabled = performance
         worker.execute { NativeBridge.nativeSetHighPerformance(enabled) }
     }
-    LaunchedEffect(initialized, receive, destination, foreground || background) {
-        if (!initialized) return@LaunchedEffect
-        if (receive && (foreground || background)) {
-            onMulticastNeeded(true)
-            // Never change to an ephemeral port while paired senders still know 44550.
-            // A previous activity can hold the socket briefly during recreation.
-            var retryMs = 250L
-            var recovering = false
-            while (true) {
-                val port = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    File(destination).mkdirs()
-                    NativeBridge.nativeStartListener(stateDir, destination, 44550)
-                }
-                listenerPort = port.coerceAtLeast(0)
-                if (port > 0) {
-                    if (recovering) statusText = "Ready"
-                    retryMs = 250L
-                    do { kotlinx.coroutines.delay(3000) } while (NativeBridge.nativeListenerAlive())
-                    listenerPort = 0
-                }
-                recovering = true
-                statusText = "Reconnecting receiver…"
-                kotlinx.coroutines.delay(retryMs)
-                retryMs = (retryMs * 2).coerceAtMost(8000L)
-            }
-        } else {
-            NativeBridge.nativeStopListener()
-            listenerPort = 0
-            Notifications.cancelIncoming(context)
-        }
-    }
-
     var peers by remember { mutableStateOf<List<PeerItem>>(emptyList()) }
     val syncPeer = peers.firstOrNull { it.deviceId == easyClipId }
     EasyClipSync(if (clipboard) syncPeer else null, stateDir) { statusText = it }
@@ -422,14 +389,51 @@ private fun EasyConnectScreen(
         }
     }
 
-    LaunchedEffect(listenerPort, background, receive, foreground, sending != null) {
-        val service = Intent(context, SharingService::class.java)
-        if ((background && receive && listenerPort > 0) || sending != null) {
-            if (foreground) runCatching { context.startForegroundService(service) }
-                .onFailure { statusText = "Android blocked background sharing. Keep EasyConnect open." }
-        } else context.stopService(service)
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        if (!it) statusText = "Enable EasyConnect notifications in Android settings to see transfer alerts."
     }
-    LaunchedEffect(listenerPort, pairingActive) { onMulticastNeeded(listenerPort > 0 || pairingActive) }
+    fun requestNotifications() {
+        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            save("notificationPrompted", true)
+            notificationPermission.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    var backgroundPrompt by remember { mutableStateOf(!prefs.contains("background")) }
+    LaunchedEffect(initialized, foreground, backgroundPrompt) {
+        if (initialized && foreground && !backgroundPrompt && (background || alerts) &&
+            !prefs.getBoolean("notificationPrompted", false)) requestNotifications()
+    }
+    if (initialized && backgroundPrompt) {
+        fun chooseBackground(enabled: Boolean) {
+            background = enabled
+            save("background", enabled)
+            backgroundPrompt = false
+        }
+        AlertDialog(
+            onDismissRequest = { chooseBackground(false) },
+            title = { Text("Receive files in the background?") },
+            text = { Text("EasyConnect can stay available when its window is closed. Android shows an ongoing notification while sharing is active.") },
+            confirmButton = { Button(onClick = { chooseBackground(true) }) { Text("Enable background sharing") } },
+            dismissButton = { androidx.compose.material3.TextButton(onClick = { chooseBackground(false) }) { Text("Only while open") } },
+        )
+    }
+    LaunchedEffect(initialized, foreground, receive, background, sending != null) {
+        if (!initialized) return@LaunchedEffect
+        if (foreground && (receive || sending != null)) {
+            runCatching { SharingService.start(context, sending != null) }
+                .onFailure { statusText = "Couldn’t start background sharing." }
+        } else if ((!receive || !background) && sending == null) {
+            context.stopService(Intent(context, SharingService::class.java))
+        }
+    }
+    LaunchedEffect(initialized) {
+        while (initialized) {
+            listenerPort = SharingService.port
+            kotlinx.coroutines.delay(500)
+        }
+    }
+    LaunchedEffect(pairingActive) { onMulticastNeeded(pairingActive) }
     LaunchedEffect(sending, stats?.total) {
         var started = 0L
         var sampleAt = 0L
@@ -493,6 +497,7 @@ private fun EasyConnectScreen(
                     }
                 }
                 val total = sizes.sum()
+                SharingService.outgoingBytes = total
                 context.mainExecutor.execute { stats = SendStats(peer.name, total) }
                 val rawJson = if (handles.isNotEmpty()) {
                     withUploadPower(context, performance && total >= 4L * 1024 * 1024) {
@@ -517,6 +522,7 @@ private fun EasyConnectScreen(
                         "Transfer complete"
                     } else {
                         stats = null
+                        if (alerts) Notifications.notifyComplete(context, msg, failed = true)
                         "Send failed: $msg"
                     }
                     onClearShared()
@@ -527,6 +533,11 @@ private fun EasyConnectScreen(
                     statusText = e.message ?: "Couldn’t send files"
                 }
             } finally {
+                SharingService.outgoingBytes = 0
+                if ((!prefs.getBoolean("background", false) || !prefs.getBoolean("receive", true)) &&
+                    !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                    context.stopService(Intent(context, SharingService::class.java))
+                }
                 handles.forEach { runCatching { it.close() } }
                 context.mainExecutor.execute { sending = null }
                 fallbackFiles.forEach { it.delete() }
@@ -605,45 +616,41 @@ private fun EasyConnectScreen(
         pairPrompt = null
     }
 
-    // A single cheap JNI counter wakes the publisher only after verification.
-    LaunchedEffect(initialized, downloadAccess, foreground) {
-        if (!initialized || !downloadAccess) return@LaunchedEffect
-        var generation = -1L
-        while (true) {
-            val current = NativeBridge.nativeReceivedGeneration()
-            if (current != generation) {
-                generation = current
-                val published = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    runCatching { DownloadInbox.publish(context) }
-                }
-                published.onSuccess { count ->
-                    if (count > 0) {
-                        statusText = "Saved to Downloads"
-                        if (alerts) Notifications.notifyComplete(context, statusText)
-                    } else if (internal && current > 0) statusText = "Saved to private storage"
-                }.onFailure { statusText = it.message ?: "Couldn’t save to Downloads" }
-            }
-            kotlinx.coroutines.delay(if (foreground) 550 else 1500)
-        }
-    }
-    LaunchedEffect(listenerPort) {
-        while (listenerPort > 0) {
-            val raw = NativeBridge.nativePendingOffer()
-            offerPrompt = if (raw.isNotBlank()) {
-                runCatching { JSONObject(raw) }.getOrNull()?.let {
-                    val peerName = it.optString("peer_name")
-                    val cnt = it.optInt("item_count")
-                    val totalBytes = it.optLong("total_bytes")
-                    if (alerts && offerPrompt == null) Notifications.notifyIncoming(context, peerName, cnt, totalBytes)
-                    Triple(peerName, cnt, totalBytes)
-                }
-            } else {
-                Notifications.cancelIncoming(context)
-                null
-            }
+    var pendingText by remember { mutableStateOf<Pair<String, String>?>(null) }
+    LaunchedEffect(listenerPort, foreground, clipboard) {
+        pendingText = null
+        offerPrompt = null
+        while (listenerPort > 0 && foreground) {
+            if (clipboard) pendingText = NativeBridge.pendingText()
+            offerPrompt = NativeBridge.nativePendingOffer().takeIf { it.isNotBlank() }
+                ?.let { runCatching { JSONObject(it) }.getOrNull() }
+                ?.let { Triple(it.optString("peer_name"), it.optInt("item_count"), it.optLong("total_bytes")) }
             kotlinx.coroutines.delay(500)
         }
-        offerPrompt = null
+    }
+
+    pendingText?.let { (eventId, origin) ->
+        val source = peers.find { it.deviceId == origin && it.receiveText }
+        if (source != null && clipboard && foreground && offerPrompt == null) {
+            fun consume(copy: Boolean) {
+                pendingText = null
+                val raw = NativeBridge.nativeIncomingText(eventId)
+                if (!copy) return
+                val text = runCatching { JSONObject(raw).getString("text") }.getOrNull()
+                if (text == null) {
+                    statusText = "Clipboard item expired or replaced"
+                    return
+                }
+                context.getSystemService(ClipboardManager::class.java)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("EasyConnect received", text))
+                statusText = "Copied text from ${source.name}"
+            }
+            AlertDialog(onDismissRequest = { consume(false) },
+                title = { Text("Text from ${source.name}") },
+                text = { Text("Replace the text on your phone’s clipboard?") },
+                confirmButton = { Button(onClick = { consume(true) }) { Text("Copy") } },
+                dismissButton = { androidx.compose.material3.TextButton(onClick = { consume(false) }) { Text("Dismiss") } })
+        }
     }
 
     renameId?.let { id ->
@@ -705,8 +712,12 @@ private fun EasyConnectScreen(
                             Text("Existing files stay where they are. Private files are removed on uninstall.", fontSize = 13.sp)
                         }
                         "Startup & background" -> {
-                            OptionSwitch("Receive while minimized", background) { background = it; save("background", it) }
-                            Text("Receiving starts when EasyConnect opens if visibility is on. Android may stop a minimized app.")
+                            OptionSwitch("Background sharing", background) { background = it; save("background", it); if (it) requestNotifications() }
+                            Text("Keep receiving when the window is closed and restore sharing after reboot. Force stopping EasyConnect pauses sharing until it opens again.")
+                            OutlinedButton(onClick = {
+                                context.startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    android.net.Uri.parse("package:${context.packageName}")))
+                            }) { Text("Review battery and background permissions") }
                         }
                         "Privacy & visibility" -> {
                             OptionSwitch("Receive from paired devices", receive) { receive = it; save("receive", it) }
@@ -714,7 +725,7 @@ private fun EasyConnectScreen(
                             OutlinedButton(onClick = { settingsPanel = null; activeTab = 3 }) { Text("Device permissions") }
                         }
                         "Notifications" -> {
-                            OptionSwitch("Transfer alerts", alerts) { alerts = it; save("alerts", it) }
+                            OptionSwitch("Transfer alerts", alerts) { alerts = it; save("alerts", it); if (it) requestNotifications() }
                             OutlinedButton(onClick = { context.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                                 .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)) }) { Text("Android notification settings") }
                         }
@@ -722,13 +733,28 @@ private fun EasyConnectScreen(
                             OptionSwitch("Allow clipboard sharing", clipboard) {
                                 clipboard = it
                                 save("clipboard", it)
+                                NativeBridge.nativeEnableClipboard(it && receive)
                                 if (!it) {
                                     easyClipId = null
                                     prefs.edit().remove("easyclipPeer").remove("easyclipSince").apply()
                                 }
                             }
                             if (clipboard) {
-                                Text("Universal clipboard", fontWeight = FontWeight.Bold)
+                                Text("Receive text", fontWeight = FontWeight.Bold)
+                                Text("Review the latest text before copying it. Unused text expires after five minutes.")
+                                peers.forEach { peer ->
+                                    OptionSwitch("Receive from ${peer.name}", peer.receiveText) { enabled ->
+                                        worker.execute {
+                                            val ok = NativeBridge.nativeSetReceivePermission(stateDir, peer.deviceId, enabled, true)
+                                            val updated = parsePeers(NativeBridge.nativeListPeers(stateDir))
+                                            context.mainExecutor.execute {
+                                                peers = updated
+                                                if (!ok) statusText = "Couldn’t change clipboard permission"
+                                            }
+                                        }
+                                    }
+                                }
+                                Text("Send to EasyClip", fontWeight = FontWeight.Bold)
                                 Text("New plain text goes to EasyClip when EasyConnect is in focus or you return to it. On the PC, enable Allow text in EasyClip for this phone.", fontSize = 14.sp)
                                 Text("Avoid copying private text while sync is on. Android’s sensitive flag and short numeric codes are skipped.", fontSize = 12.sp)
                                 val targets = peers.filter { it.os.equals("windows", true) }
@@ -1662,6 +1688,7 @@ private fun parsePeers(json: String): List<PeerItem> = runCatching {
                     name = o.getString("name"),
                     os = o.optString("os", "unknown"),
                     alwaysReceive = o.optBoolean("always_receive"),
+                    receiveText = o.optBoolean("receive_text"),
                     lastAddr = if (o.isNull("last_addr")) null else o.optString("last_addr"),
                 )
             )
