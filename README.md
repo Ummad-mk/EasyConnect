@@ -42,6 +42,19 @@ Build outputs live in `target/installers` and are excluded from Git. The Windows
 
 The following measurements come from **development builds** on a Galaxy A55 5 GHz hotspot and an Intel AX203 Windows laptop. They are observations from one setup. The installer builds include later changes to Android upload buffering, diagnostics and the live speed display.
 
+### Local Wi-Fi speeds
+
+The best verified whole-file averages in the recorded 256 MiB tests were **81.5 MB/s from Windows to Android** and **77.2 MB/s from Android to Windows**. These are individual runs, not instantaneous peaks or guaranteed rates. MB/s here means one million bytes per second. Transfer timing runs from acceptance through verification and excludes pairing and approval.
+
+| Test on the local hotspot | Windows → Android | Android → Windows |
+| --- | ---: | ---: |
+| Best recorded 256 MiB file average | 81.5 MB/s | 77.2 MB/s |
+| Three 1 GB files sent separately | 78.5, 75.0, 77.3 MB/s | 31.6, 32.2, 34.2 MB/s |
+| Mean of those three runs | **76.9 MB/s** | **32.7 MB/s** |
+| Separate raw TCP test, approximate range | 80–84 MB/s | 40–80.6 MB/s |
+
+The raw TCP test bypassed EasyConnect. The highest reported Wi-Fi rate was 866.7 **Mbps** (108.3 MB/s before overhead). It changed during testing, especially on Android uploads. These measurements describe local transfers and say nothing about internet speed.
+
 ### One file at a time
 
 Each run used a 1 GB synthetic file (1,000,000,000 bytes). All six transfers completed and verified. The table reports useful file throughput divided by the sampled Wi-Fi link rate for the active direction.
@@ -62,6 +75,8 @@ Each pair moved 1 GB each way with overlapping transfers. All six files verified
 | 3 | 41.7 s | 57.4% | 95.92% |
 
 Shared utilization sums the two estimated transmission times (file bits divided by the mean directional link rate) and divides by pair duration. Payload share uses file bytes divided by total Windows adapter bytes sent and received. Adapter counters include background traffic and omit some radio overhead. Neither measure directly captures airtime.
+
+Combined payload throughput was **47.2–48.0 MB/s** across the three pairs, calculated from 2 GB divided by the time for both files to finish.
 
 ### Android upload tuning
 
