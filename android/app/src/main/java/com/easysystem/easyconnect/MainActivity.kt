@@ -15,6 +15,24 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -85,27 +103,28 @@ data class PeerItem(
     val name: String,
     val os: String,
     val lastAddr: String?,
+    val alwaysReceive: Boolean,
 )
 
 private object EcPalette {
-    val LightBgTop = Color(0xFFE7F6F5)
-    val LightBgBot = Color(0xFFF3FAFA)
-    val LightCard = Color(0xEBFFFFFF)
-    val LightTile = Color(0xFFF4FAFA)
-    val LightBorder = Color(0x1A004B50)
-    val LightText = Color(0xFF1A2B2F)
-    val LightSub = Color(0xFF5D7378)
-    val LightAccent = Color(0xFF008B8D)
+    val LightBgTop = Color(0xFFF7F8FA)
+    val LightBgBot = Color(0xFFEDF5F9)
+    val LightCard = Color(0xD2EDF4F9)
+    val LightTile = Color(0xD9EAF3F7)
+    val LightBorder = Color(0xF5FFFFFF)
+    val LightText = Color(0xFF39414D)
+    val LightSub = Color(0xFF666F82)
+    val LightAccent = Color(0xFF007C80)
 
-    val DarkBgTop = Color(0xFF0B2228)
-    val DarkBgBot = Color(0xFF071317)
-    val DarkCard = Color(0xDB132A30)
-    val DarkTile = Color(0xE018363E)
-    val DarkBorder = Color(0x3364E2CF)
+    val DarkBgTop = Color(0xFF0C181E)
+    val DarkBgBot = Color(0xFF0A171D)
+    val DarkCard = Color(0xEA182A32)
+    val DarkTile = Color(0xE01D353F)
+    val DarkBorder = Color(0x9BB5CCD7)
     val DarkText = Color(0xFFEDF5F6)
-    val DarkSub = Color(0xFF9BB6BC)
+    val DarkSub = Color(0xFFCDD6DE)
     val DarkAccent = Color(0xFF008F95)
-    val DarkAqua = Color(0xFF5AE0CD)
+    val DarkAqua = Color(0xFF67E4DA)
 }
 
 class MainActivity : ComponentActivity() {
@@ -116,21 +135,29 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Notifications.ensureChannels(this)
         captureShareIntent(intent)
 
         val stateDir = File(filesDir, "easyconnect").apply { mkdirs() }.absolutePath
-        val inboxDir = File(getExternalFilesDir(null) ?: filesDir, "Received")
-            .apply { mkdirs() }
-            .absolutePath
+        val inboxDir = DownloadInbox.spool(this).absolutePath
 
         val prefs = getSharedPreferences("easyconnect_ui", Context.MODE_PRIVATE)
         val hasSavedTheme = prefs.contains("dark_mode")
 
+        if (Build.VERSION.SDK_INT >= 31) {
+            splashScreen.setOnExitAnimationListener { splash ->
+                if (prefs.getBoolean("reduceMotion", false)) splash.remove()
+                else splash.animate().alpha(0f).setDuration(140).withEndAction { splash.remove() }.start()
+            }
+        }
         setContent {
             val sysDark = isSystemInDarkTheme()
             var isDark by remember {
                 mutableStateOf(if (hasSavedTheme) prefs.getBoolean("dark_mode", sysDark) else sysDark)
+            }
+            androidx.compose.runtime.SideEffect {
+                val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
+                controller.isAppearanceLightStatusBars = !isDark
+                controller.isAppearanceLightNavigationBars = !isDark
             }
             val lightColors = lightColorScheme(
                 primary = EcPalette.LightAccent,
@@ -224,6 +251,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopService(Intent(this, SharingService::class.java))
         NativeBridge.nativeStopListener()
         setMulticastLock(false)
         worker.shutdown()
@@ -245,17 +273,116 @@ private fun EasyConnectScreen(
     val context = LocalContext.current
     var deviceId by remember { mutableStateOf("...") }
     var deviceName by remember { mutableStateOf(Build.MODEL ?: "Android") }
-    var listenerPort by remember { mutableIntStateOf(0) }
-    var qrInput by remember { mutableStateOf("") }
     var statusText by remember { mutableStateOf("Ready") }
+    var listenerPort by remember { mutableIntStateOf(0) }
+    val prefs = remember { context.getSharedPreferences("easyconnect_ui", Context.MODE_PRIVATE) }
+    fun save(key: String, value: Boolean) = prefs.edit().putBoolean(key, value).apply()
+    var receive by remember { mutableStateOf(prefs.getBoolean("receive", true)) }
+    var background by remember { mutableStateOf(prefs.getBoolean("background", true)) }
+    var performance by remember { mutableStateOf(prefs.getBoolean("fast", true)) }
+    var internal by remember { mutableStateOf(prefs.getBoolean("internal", false)) }
+    var alerts by remember { mutableStateOf(prefs.getBoolean("alerts", true)) }
+    var clipboard by remember { mutableStateOf(prefs.getBoolean("clipboard", true)) }
+    var reduceMotion by remember { mutableStateOf(prefs.getBoolean("reduceMotion", false)) }
+    var settingsPanel by remember { mutableStateOf<String?>(null) }
+    var renameId by remember { mutableStateOf<String?>(null) }
+    var draft by remember { mutableStateOf("") }
+    var codeInput by remember { mutableStateOf("") }
+    var serverAddress by remember { mutableStateOf("") }
+    var manual by remember { mutableStateOf(false) }
+    var foreground by remember { mutableStateOf(true) }
+    var initialized by remember { mutableStateOf(false) }
+    var stats by remember { mutableStateOf<SendStats?>(null) }
+    val destination = if (internal) File(context.filesDir, "Received").absolutePath else inboxDir
+    var easyClipId by remember { mutableStateOf(prefs.getString("easyclipPeer", null)) }
+    var downloadAccess by remember { mutableStateOf(Build.VERSION.SDK_INT >= 29 ||
+        context.checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED) }
+    val storageRequest = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        downloadAccess = it
+        if (!it) statusText = "Downloads access denied. Files will be kept in EasyConnect."
+    }
+    LaunchedEffect(internal) {
+        if (!internal && !downloadAccess && Build.VERSION.SDK_INT < 29) {
+            storageRequest.launch(android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        }
+    }
+    val lifecycle = (context as ComponentActivity).lifecycle
+    androidx.compose.runtime.DisposableEffect(lifecycle) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> foreground = true
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> foreground = false
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(performance) {
+        val enabled = performance
+        worker.execute { NativeBridge.nativeSetHighPerformance(enabled) }
+    }
+    LaunchedEffect(initialized, receive, destination, foreground || background) {
+        if (!initialized) return@LaunchedEffect
+        if (receive && (foreground || background)) {
+            onMulticastNeeded(true)
+            // Never change to an ephemeral port while paired senders still know 44550.
+            // A previous activity can hold the socket briefly during recreation.
+            var retryMs = 250L
+            var recovering = false
+            while (true) {
+                val port = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    File(destination).mkdirs()
+                    NativeBridge.nativeStartListener(stateDir, destination, 44550)
+                }
+                listenerPort = port.coerceAtLeast(0)
+                if (port > 0) {
+                    if (recovering) statusText = "Ready"
+                    retryMs = 250L
+                    do { kotlinx.coroutines.delay(3000) } while (NativeBridge.nativeListenerAlive())
+                    listenerPort = 0
+                }
+                recovering = true
+                statusText = "Reconnecting receiver…"
+                kotlinx.coroutines.delay(retryMs)
+                retryMs = (retryMs * 2).coerceAtMost(8000L)
+            }
+        } else {
+            NativeBridge.nativeStopListener()
+            listenerPort = 0
+            Notifications.cancelIncoming(context)
+        }
+    }
+
     var peers by remember { mutableStateOf<List<PeerItem>>(emptyList()) }
+    val syncPeer = peers.firstOrNull { it.deviceId == easyClipId }
+    EasyClipSync(if (clipboard) syncPeer else null, stateDir) { statusText = it }
     var pendingTarget by remember { mutableStateOf<PeerItem?>(null) }
     var pairingActive by remember { mutableStateOf(false) }
     var pairPrompt by remember { mutableStateOf<Pair<String, String>?>(null) }
     var offerPrompt by remember { mutableStateOf<Triple<String, Int, Long>?>(null) }
-    var activeTab by remember { mutableIntStateOf(2) } // 0=Activity, 1=Transfers, 2=Send, 3=Devices, 4=Settings
+    var activeTab by androidx.compose.runtime.saveable.rememberSaveable { mutableIntStateOf(2) } // 0=Activity, 1=Transfers, 2=Send, 3=Devices, 4=Settings
+    var search by remember { mutableStateOf("") }
+    var days by remember { mutableIntStateOf(7) }
+    var direction by remember { mutableIntStateOf(0) }
+    var completedOnly by remember { mutableStateOf(false) }
+    var historyNotice by remember { mutableStateOf<String?>(null) }
+    var activityRows by remember { mutableStateOf(emptyList<ActivityRow>()) }
+    var sending by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(activeTab, statusText, peers) {
+        if (activeTab == 0) {
+            val names = peers.associate { it.deviceId to it.name }
+            val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { loadActivity(stateDir, names) }
+            }
+            activityRows = result.getOrDefault(emptyList())
+            historyNotice = if (result.isFailure) "Could not read activity" else null
+        }
+    }
     val keystoreLabel = remember { KeystoreVault.statusLabel() }
 
+    androidx.activity.compose.BackHandler(enabled = activeTab != 2) { activeTab = 2 }
     val cardBg = if (isDark) EcPalette.DarkCard else EcPalette.LightCard
     val tileBg = if (isDark) EcPalette.DarkTile else EcPalette.LightTile
     val borderCol = if (isDark) EcPalette.DarkBorder else EcPalette.LightBorder
@@ -263,6 +390,29 @@ private fun EasyConnectScreen(
     val sub = if (isDark) EcPalette.DarkSub else EcPalette.LightSub
     val accent = if (isDark) EcPalette.DarkAccent else EcPalette.LightAccent
     val aqua = if (isDark) EcPalette.DarkAqua else EcPalette.LightAccent
+
+    var chosenId by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
+    var pickingPeer by remember { mutableStateOf(false) }
+    val primaryPeer = peers.firstOrNull { it.deviceId == chosenId }
+        ?: peers.singleOrNull()?.takeIf { chosenId == null }
+
+    if (pickingPeer) {
+        AlertDialog(
+            onDismissRequest = { pickingPeer = false },
+            title = { Text("Send to") },
+            text = {
+                LazyColumn {
+                    items(peers, key = { it.deviceId }) { peer ->
+                        Text(peer.name, Modifier.fillMaxWidth().clickable {
+                            chosenId = peer.deviceId
+                            pickingPeer = false
+                        }.padding(16.dp))
+                    }
+                }
+            },
+            confirmButton = { OutlinedButton(onClick = { pickingPeer = false }) { Text("Cancel") } },
+        )
+    }
 
     fun refreshPeers() {
         worker.execute {
@@ -272,15 +422,54 @@ private fun EasyConnectScreen(
         }
     }
 
+    LaunchedEffect(listenerPort, background, receive, foreground, sending != null) {
+        val service = Intent(context, SharingService::class.java)
+        if ((background && receive && listenerPort > 0) || sending != null) {
+            if (foreground) runCatching { context.startForegroundService(service) }
+                .onFailure { statusText = "Android blocked background sharing. Keep EasyConnect open." }
+        } else context.stopService(service)
+    }
+    LaunchedEffect(listenerPort, pairingActive) { onMulticastNeeded(listenerPort > 0 || pairingActive) }
+    LaunchedEffect(sending, stats?.total) {
+        var started = 0L
+        var sampleAt = 0L
+        var sampleBytes = 0L
+        var liveRate = 0.0
+        while (sending != null) {
+            kotlinx.coroutines.delay(220)
+            val current = stats ?: continue
+            if (current.finished) break
+            val sent = NativeBridge.nativeSentBytes()
+            if (sent == 0L) continue
+            val now = android.os.SystemClock.elapsedRealtime()
+            // The first poll includes the initial QUIC queue and has no timed baseline.
+            if (started == 0L || sent < sampleBytes) {
+                started = now
+                sampleAt = now
+                sampleBytes = sent
+                liveRate = 0.0
+            } else if (now - sampleAt >= 600L) {
+                val rate = (sent - sampleBytes) / ((now - sampleAt) * 1000.0)
+                liveRate = if (liveRate == 0.0 || rate == 0.0) rate else (liveRate + rate) / 2
+                sampleAt = now
+                sampleBytes = sent
+            }
+            stats = current.copy(sent = sent, elapsed = now - started, speed = liveRate)
+        }
+    }
+
     fun sendUrisToPeer(peer: PeerItem, uris: List<Uri>) {
+        if (sending != null) { activeTab = 1; return }
+        stats = null
         val addr = peer.lastAddr
         if (addr.isNullOrBlank()) {
             statusText = "No cached address for ${peer.name}. Re-pair or start listener."
             return
         }
+        sending = peer.name
         statusText = "Sending ${uris.size} item(s) to ${peer.name}..."
         worker.execute {
-            val fds = ArrayList<Int>(uris.size)
+            val handles = ArrayList<android.os.ParcelFileDescriptor>(uris.size)
             val names = ArrayList<String>(uris.size)
             val sizes = ArrayList<Long>(uris.size)
             val fallbackFiles = ArrayList<File>()
@@ -288,46 +477,65 @@ private fun EasyConnectScreen(
                 for (uri in uris) {
                     val meta = queryUriMeta(context, uri)
                     val pfd = runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
-                    val size = meta.second.takeIf { it >= 0L } ?: (pfd?.statSize ?: -1L)
+                    val size = pfd?.statSize?.takeIf { it >= 0L } ?: meta.second
                     if (pfd != null && size >= 0L) {
-                        fds.add(pfd.detachFd())
+                        handles.add(pfd)
                         names.add(meta.first)
                         sizes.add(size)
                     } else {
                         pfd?.close()
                         val copied = copyUriToCache(context, uri)
-                        if (copied != null) fallbackFiles.add(copied)
+                        if (copied == null) throw java.io.IOException("Could not open ${meta.first}")
+                        fallbackFiles.add(copied)
+                        handles.add(android.os.ParcelFileDescriptor.open(copied, android.os.ParcelFileDescriptor.MODE_READ_ONLY))
+                        names.add(meta.first)
+                        sizes.add(copied.length())
                     }
                 }
-                val rawJson = if (fds.isNotEmpty()) {
-                    NativeBridge.nativeSendFds(
-                        stateDir, addr, peer.deviceId,
-                        fds.toIntArray(), names.toTypedArray(), sizes.toLongArray(),
-                    )
-                } else if (fallbackFiles.isNotEmpty()) {
-                    NativeBridge.nativeSendFile(stateDir, addr, peer.deviceId, fallbackFiles.first().absolutePath)
+                val total = sizes.sum()
+                context.mainExecutor.execute { stats = SendStats(peer.name, total) }
+                val rawJson = if (handles.isNotEmpty()) {
+                    withUploadPower(context, performance && total >= 4L * 1024 * 1024) {
+                        NativeBridge.nativeSendFds(
+                            stateDir, addr, peer.deviceId,
+                            handles.map { it.detachFd() }.toIntArray(), names.toTypedArray(), sizes.toLongArray(),
+                        )
+                    }
                 } else {
                     """{"ok":false,"message":"Could not open selected file(s)"}"""
                 }
                 val res = JSONObject(rawJson)
                 val msg = res.optString("message", "Done")
-                val therm = readThermalLabel(context)
+
                 context.mainExecutor.execute {
                     statusText = if (res.optBoolean("ok")) {
-                        Notifications.notifyComplete(context, msg)
-                        "$msg | $therm"
+                        val bytes = res.optLong("bytes_sent", total)
+                        val transferMs = (res.optLong("total_ms") - res.optLong("offer_ms") - res.optLong("connect_ms")).coerceAtLeast(0L)
+                        val speed = if (transferMs > 0L) bytes / (transferMs * 1000.0) else 0.0
+                        if (alerts) Notifications.notifyComplete(context, "Sent ${amount(bytes)} to ${peer.name}")
+                        stats = SendStats(peer.name, total, bytes, speed, transferMs, true)
+                        "Transfer complete"
                     } else {
+                        stats = null
                         "Send failed: $msg"
                     }
                     onClearShared()
                 }
+            } catch (e: Exception) {
+                context.mainExecutor.execute {
+                    stats = null
+                    statusText = e.message ?: "Couldn’t send files"
+                }
             } finally {
+                handles.forEach { runCatching { it.close() } }
+                context.mainExecutor.execute { sending = null }
                 fallbackFiles.forEach { it.delete() }
             }
         }
     }
 
     fun sendClipboardToPeer(peer: PeerItem) {
+        if (!clipboard) { settingsPanel = "Clipboard"; return }
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clip = sharedText ?: cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()
         val addr = peer.lastAddr
@@ -349,7 +557,7 @@ private fun EasyConnectScreen(
     }
 
     val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-        val peer = pendingTarget ?: peers.firstOrNull()
+        val peer = pendingTarget
         if (uris.isNotEmpty() && peer != null) {
             sendUrisToPeer(peer, uris)
         } else if (uris.isNotEmpty()) {
@@ -357,22 +565,29 @@ private fun EasyConnectScreen(
         }
     }
 
-    val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
-        val peer = pendingTarget ?: peers.firstOrNull()
-        if (uris.isNotEmpty() && peer != null) {
-            sendUrisToPeer(peer, uris)
+    fun chooseFiles(types: Array<String> = arrayOf("*/*")) {
+        when {
+            peers.isEmpty() -> activeTab = 3
+            primaryPeer == null -> pickingPeer = true
+            else -> {
+                pendingTarget = primaryPeer
+                filePicker.launch(types)
+            }
         }
     }
 
     LaunchedEffect(Unit) {
         worker.execute {
+            Notifications.ensureChannels(context.applicationContext)
             val initJson = JSONObject(NativeBridge.nativeInit(stateDir, deviceName))
             val id = initJson.optString("device_id", "unknown")
             val peersList = parsePeers(NativeBridge.nativeListPeers(stateDir))
             context.mainExecutor.execute {
                 deviceId = id
+                initialized = initJson.optBoolean("ok")
+                deviceName = initJson.optString("device_name").ifBlank { deviceName }
                 peers = peersList
-                statusText = "Ready"
+                statusText = if (initialized) "Ready" else "Couldn’t start EasyConnect"
             }
         }
     }
@@ -390,6 +605,27 @@ private fun EasyConnectScreen(
         pairPrompt = null
     }
 
+    // A single cheap JNI counter wakes the publisher only after verification.
+    LaunchedEffect(initialized, downloadAccess, foreground) {
+        if (!initialized || !downloadAccess) return@LaunchedEffect
+        var generation = -1L
+        while (true) {
+            val current = NativeBridge.nativeReceivedGeneration()
+            if (current != generation) {
+                generation = current
+                val published = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching { DownloadInbox.publish(context) }
+                }
+                published.onSuccess { count ->
+                    if (count > 0) {
+                        statusText = "Saved to Downloads"
+                        if (alerts) Notifications.notifyComplete(context, statusText)
+                    } else if (internal && current > 0) statusText = "Saved to private storage"
+                }.onFailure { statusText = it.message ?: "Couldn’t save to Downloads" }
+            }
+            kotlinx.coroutines.delay(if (foreground) 550 else 1500)
+        }
+    }
     LaunchedEffect(listenerPort) {
         while (listenerPort > 0) {
             val raw = NativeBridge.nativePendingOffer()
@@ -398,7 +634,7 @@ private fun EasyConnectScreen(
                     val peerName = it.optString("peer_name")
                     val cnt = it.optInt("item_count")
                     val totalBytes = it.optLong("total_bytes")
-                    Notifications.notifyIncoming(context, peerName, cnt, totalBytes)
+                    if (alerts && offerPrompt == null) Notifications.notifyIncoming(context, peerName, cnt, totalBytes)
                     Triple(peerName, cnt, totalBytes)
                 }
             } else {
@@ -408,6 +644,112 @@ private fun EasyConnectScreen(
             kotlinx.coroutines.delay(500)
         }
         offerPrompt = null
+    }
+
+    renameId?.let { id ->
+        AlertDialog(
+            onDismissRequest = { renameId = null },
+            title = { Text(if (id.isEmpty()) "Rename this phone" else "Rename device") },
+            text = {
+                Column {
+                    OutlinedTextField(draft, { if (it.length <= 64) draft = it }, singleLine = true,
+                        label = { Text("Device name") })
+                    Text(if (id.isEmpty()) "Shown when pairing new devices." else "Only changes the name on this phone.",
+                        modifier = Modifier.padding(top = 10.dp), fontSize = 13.sp)
+                }
+            },
+            confirmButton = { Button(enabled = draft.isNotBlank(), onClick = {
+                val name = draft.trim()
+                renameId = null
+                worker.execute {
+                    val result = JSONObject(NativeBridge.nativeRenameDevice(stateDir, id, name))
+                    val updated = parsePeers(NativeBridge.nativeListPeers(stateDir))
+                    context.mainExecutor.execute {
+                        if (result.optBoolean("ok")) {
+                            if (id.isEmpty()) deviceName = name
+                            peers = updated
+                        }
+                        statusText = result.optString("message")
+                    }
+                }
+            }) { Text("Save") } },
+            dismissButton = { OutlinedButton(onClick = { renameId = null }) { Text("Cancel") } }
+        )
+    }
+
+    settingsPanel?.let { panel ->
+        AlertDialog(onDismissRequest = { settingsPanel = null }, title = { Text(panel) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    when (panel) {
+                        "Appearance" -> {
+                            OptionSwitch("Dark mode", isDark, onToggleTheme)
+                            OptionSwitch("Reduce motion", reduceMotion) { reduceMotion = it; save("reduceMotion", it) }
+                        }
+                        "Performance" -> {
+                            OptionSwitch("High Performance", performance) { performance = it; save("fast", it) }
+                            Text(if (performance) "Send up to four files in parallel." else "Balanced mode sends one file at a time.")
+                            Text(readThermalLabel(context))
+                        }
+                        "Storage" -> {
+                            Text("Save new files in")
+                            listOf(false to "Downloads", true to "Private internal storage").forEach { (choice, label) ->
+                                Row(Modifier.fillMaxWidth().clickable {
+                                    internal = choice; save("internal", choice)
+                                }, verticalAlignment = Alignment.CenterVertically) {
+                                    androidx.compose.material3.RadioButton(selected = internal == choice, onClick = null)
+                                    Text(label, Modifier.padding(start = 10.dp))
+                                }
+                            }
+                            Text(if (internal) destination else "Files → Downloads", fontSize = 12.sp)
+                            Text("Existing files stay where they are. Private files are removed on uninstall.", fontSize = 13.sp)
+                        }
+                        "Startup & background" -> {
+                            OptionSwitch("Receive while minimized", background) { background = it; save("background", it) }
+                            Text("Receiving starts when EasyConnect opens if visibility is on. Android may stop a minimized app.")
+                        }
+                        "Privacy & visibility" -> {
+                            OptionSwitch("Receive from paired devices", receive) { receive = it; save("receive", it) }
+                            Text("You can still send when receiving is off.")
+                            OutlinedButton(onClick = { settingsPanel = null; activeTab = 3 }) { Text("Device permissions") }
+                        }
+                        "Notifications" -> {
+                            OptionSwitch("Transfer alerts", alerts) { alerts = it; save("alerts", it) }
+                            OutlinedButton(onClick = { context.startActivity(Intent(android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, context.packageName)) }) { Text("Android notification settings") }
+                        }
+                        "Clipboard" -> {
+                            OptionSwitch("Allow clipboard sharing", clipboard) {
+                                clipboard = it
+                                save("clipboard", it)
+                                if (!it) {
+                                    easyClipId = null
+                                    prefs.edit().remove("easyclipPeer").remove("easyclipSince").apply()
+                                }
+                            }
+                            if (clipboard) {
+                                Text("Universal clipboard", fontWeight = FontWeight.Bold)
+                                Text("New plain text goes to EasyClip when EasyConnect is in focus or you return to it. On the PC, enable Allow text in EasyClip for this phone.", fontSize = 14.sp)
+                                Text("Avoid copying private text while sync is on. Android’s sensitive flag and short numeric codes are skipped.", fontSize = 12.sp)
+                                val targets = peers.filter { it.os.equals("windows", true) }
+                                if (targets.isEmpty()) Text("Pair a Windows PC first.")
+                                targets.forEach { peer ->
+                                    OptionSwitch(peer.name, easyClipId == peer.deviceId) { enabled ->
+                                        easyClipId = if (enabled) peer.deviceId else null
+                                        prefs.edit().putString("easyclipPeer", easyClipId)
+                                            .putLong("easyclipSince", System.currentTimeMillis()).apply()
+                                    }
+                                }
+                            }
+                        }
+                        "About" -> {
+                            Text("EasyConnect " + context.packageManager.getPackageInfo(context.packageName, 0).versionName)
+                            Text("$deviceName\nID: $deviceId\nKeys: $keystoreLabel")
+                            OutlinedButton(onClick = { settingsPanel = null; draft = deviceName; renameId = "" }) { Text("Rename phone") }
+                        }
+                    }
+                }
+            }, confirmButton = { Button(onClick = { settingsPanel = null }) { Text("Done") } })
     }
 
     pairPrompt?.let { (peerName, code) ->
@@ -439,6 +781,10 @@ private fun EasyConnectScreen(
         )
     }
 
+    val launch = remember { androidx.compose.animation.core.Animatable(if (reduceMotion) 1f else 0f) }
+    LaunchedEffect(reduceMotion) {
+        if (reduceMotion) launch.snapTo(1f) else launch.animateTo(1f, tween(450, easing = androidx.compose.animation.core.LinearOutSlowInEasing))
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -451,22 +797,26 @@ private fun EasyConnectScreen(
                 )
             )
     ) {
+        val wave = if (isDark) R.drawable.wave_dark else R.drawable.wave_light
+        ReferenceArt(wave, Modifier.align(Alignment.TopEnd).padding(top = 76.dp).fillMaxWidth(.58f).aspectRatio(2.26f))
+        // Blur only our own decorative layer behind the floating navigation.
+        val underlay = Modifier.align(Alignment.BottomEnd).padding(bottom = 52.dp).fillMaxWidth(.8f).aspectRatio(2.8f)
+        ReferenceArt(wave, if (Build.VERSION.SDK_INT >= 31) underlay.blur(3.dp) else underlay)
         Scaffold(
             containerColor = Color.Transparent,
             bottomBar = {
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    shape = RoundedCornerShape(28.dp),
-                    color = cardBg,
-                    tonalElevation = 8.dp,
+                        .navigationBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp),
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color.Transparent,
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(1.dp, borderCol, RoundedCornerShape(28.dp))
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .glassSurface(cardBg, borderCol, 20.dp)
+                            .padding(horizontal = 6.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -475,11 +825,10 @@ private fun EasyConnectScreen(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(18.dp))
-                                .background(accent)
+                                .background(if (activeTab == 2) tealFill() else Brush.verticalGradient(listOf(cardBg, tileBg)))
                                 .clickable {
                                     if (activeTab == 2 && peers.isNotEmpty()) {
-                                        pendingTarget = peers.first()
-                                        filePicker.launch(arrayOf("*/*"))
+                                        chooseFiles()
                                     } else {
                                         activeTab = 2
                                     }
@@ -488,8 +837,8 @@ private fun EasyConnectScreen(
                             contentAlignment = Alignment.Center,
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                SendIcon(Color.White, 18.dp)
-                                Text("Send", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                SendIcon(if (activeTab == 2) Color.White else aqua, 21.dp)
+                                Text("Send", color = if (activeTab == 2) Color.White else txt, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                         BottomNavItem("Devices", activeTab == 3, aqua, sub) { activeTab = 3 }
@@ -498,14 +847,19 @@ private fun EasyConnectScreen(
                 }
             }
         ) { padding ->
+            AnimatedContent(targetState = activeTab, modifier = Modifier.padding(padding), label = "Page", transitionSpec = {
+                val sign = if (targetState > initialState) 1 else -1
+                if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None
+                else (slideInHorizontally(spring(dampingRatio = 1f, stiffness = 380f)) { sign * it / 9 } +
+                    fadeIn(tween(190))) togetherWith (slideOutHorizontally(tween(175)) { -sign * it / 13 } +
+                    fadeOut(tween(125)))
+            }) { page ->
             LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(padding)
-                    .padding(horizontal = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
+                modifier = Modifier.fillMaxSize()
+                    .padding(horizontal = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(if (page == 4 || page == 0) 7.dp else 16.dp),
             ) {
-                // Header with official logo + QR action (matching Images 1 & 2)
+
                 item {
                     Spacer(Modifier.height(6.dp))
                     Row(
@@ -521,30 +875,31 @@ private fun EasyConnectScreen(
                                 painter = painterResource(id = R.drawable.easyconnect_logo),
                                 contentDescription = "EasyConnect Logo",
                                 modifier = Modifier
-                                    .size(34.dp)
-                                    .clip(RoundedCornerShape(9.dp)),
+                                    .size(59.dp)
+                                    .graphicsLayer {
+                                        scaleX = .92f + .08f * launch.value
+                                        scaleY = scaleX
+                                        rotationZ = -6f * (1 - launch.value)
+                                    },
                             )
-                            Text("EasyConnect", fontSize = 20.sp, fontWeight = FontWeight.Bold, color = txt)
+                            Text("EasyConnect", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = txt)
                         }
                         Box(
                             modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(cardBg)
-                                .border(1.dp, borderCol, RoundedCornerShape(12.dp))
+                                .size(48.dp)
                                 .clickable { activeTab = 3 },
                             contentAlignment = Alignment.Center,
                         ) {
-                            QrIcon(aqua, 20.dp)
+                            QrIcon(aqua, 28.dp)
                         }
                     }
                 }
 
-                // SEND TAB (EXACT match to Images 1 & 2)
-                if (activeTab == 2) {
+
+                if (page == 2) {
                     item {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text("Send files", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = txt)
+                        Column(Modifier.padding(start = 6.dp),verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Send files", fontSize = 33.sp, fontWeight = FontWeight.Bold, color = txt)
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(7.dp),
@@ -555,17 +910,19 @@ private fun EasyConnectScreen(
                                         .clip(CircleShape)
                                         .background(aqua)
                                 )
-                                Text(statusText, fontSize = 14.sp, color = sub, maxLines = 1)
+                                Text(statusText, Modifier.animateContentSize(), fontSize = 16.sp, color = sub)
                             }
                         }
                     }
 
-                    // Connected PC card
-                    val primaryPeer = peers.firstOrNull()
+
+
+                    stats?.let { info -> item { SendBanner(info, cardBg, aqua, txt, sub) { stats = null; statusText = "Ready" } } }
                     if (primaryPeer != null) {
                         item {
                             GlassCard(cardBg, borderCol, onClick = {
-                                if (sharedUris.isNotEmpty()) {
+                                if (peers.size > 1) pickingPeer = true
+                                else if (sharedUris.isNotEmpty()) {
                                     sendUrisToPeer(primaryPeer, sharedUris)
                                 } else {
                                     pendingTarget = primaryPeer
@@ -573,20 +930,30 @@ private fun EasyConnectScreen(
                                 }
                             }) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f),
                                     ) {
-                                        LaptopHero(isDark, aqua)
-                                        Column {
-                                            Text(primaryPeer.name, fontSize = 17.sp, fontWeight = FontWeight.Bold, color = txt)
+                                        val phone = primaryPeer.os in listOf("android", "ios")
+                                        if (phone) {
+                                            ReferenceArt(if (isDark) R.drawable.phone_dark else R.drawable.phone_light,
+                                                Modifier.width(61.dp).height(79.dp))
+                                        } else {
+                                            ReferenceArt(if (isDark) R.drawable.laptop_dark else R.drawable.laptop_light,
+                                                Modifier.fillMaxWidth(.33f).aspectRatio(1.47f))
+                                        }
+                                        Column(Modifier.weight(1f)) {
+                                            Text(primaryPeer.name, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = txt,
+                                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            val state = if (primaryPeer.lastAddr.isNullOrBlank()) "Paired" else "Ready"
                                             Text(
-                                                "${primaryPeer.os.replaceFirstChar { it.uppercase() }} · Connected",
-                                                fontSize = 13.sp,
+                                                "${primaryPeer.os.replaceFirstChar { it.uppercase() }} · $state",
+                                                fontSize = 14.sp,
                                                 color = sub,
                                             )
                                         }
@@ -597,43 +964,51 @@ private fun EasyConnectScreen(
                         }
                     }
 
-                    // Large frosted folder hero card + Choose files + 3 quick tiles
+                    if (primaryPeer == null && peers.isNotEmpty()) {
+                        item {
+                            GlassCard(cardBg, borderCol, onClick = { pickingPeer = true }) {
+                                Text("Choose a device", Modifier.padding(18.dp), color = txt, fontSize = 18.sp)
+                            }
+                        }
+                    }
+
                     item {
                         GlassCard(cardBg, borderCol) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(horizontal = 18.dp, vertical = 22.dp),
+                                    .padding(horizontal = 18.dp).padding(bottom = 22.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(18.dp),
+                                verticalArrangement = Arrangement.Top,
                             ) {
-                                FolderHeroIllustration(isDark)
+                                ReferenceArt(if (isDark) R.drawable.folder_dark else R.drawable.folder_light,
+                                    Modifier.fillMaxWidth().aspectRatio(1.94f))
 
                                 Button(
                                     onClick = {
-                                        val peer = peers.firstOrNull()
+                                        val peer = primaryPeer
                                         if (sharedUris.isNotEmpty() && peer != null) {
                                             sendUrisToPeer(peer, sharedUris)
                                         } else {
-                                            pendingTarget = peer
-                                            filePicker.launch(arrayOf("*/*"))
+                                            chooseFiles()
                                         }
                                     },
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(52.dp),
+                                        .fillMaxWidth(.83f)
+                                        .height(50.dp).background(tealFill(), CircleShape),
                                     shape = RoundedCornerShape(26.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent),
                                 ) {
                                     Text(
-                                        if (sharedUris.size > 1) "Send ${sharedUris.size} files" else "Choose files",
-                                        fontSize = 16.sp,
+                                        if (sharedUris.isNotEmpty()) "Send ${sharedUris.size} item(s)" else "Choose files",
+                                        fontSize = 20.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = Color.White,
                                     )
                                     Spacer(Modifier.width(8.dp))
-                                    ChevronIcon(Color.White, 14.dp)
+                                    ChevronIcon(Color.White, 16.dp)
                                 }
+                                Spacer(Modifier.height(17.dp))
 
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -646,10 +1021,9 @@ private fun EasyConnectScreen(
                                         border = borderCol,
                                         txt = txt,
                                         onClick = {
-                                            pendingTarget = peers.firstOrNull()
-                                            mediaPicker.launch("image/*")
+                                            chooseFiles(arrayOf("image/*", "video/*"))
                                         },
-                                    ) { PhotoIcon(aqua, 24.dp) }
+                                    ) { PhotoIcon(aqua, 27.dp) }
                                     QuickTile(
                                         modifier = Modifier.weight(1f),
                                         label = "Folders",
@@ -657,10 +1031,9 @@ private fun EasyConnectScreen(
                                         border = borderCol,
                                         txt = txt,
                                         onClick = {
-                                            pendingTarget = peers.firstOrNull()
-                                            filePicker.launch(arrayOf("*/*"))
+                                            chooseFiles()
                                         },
-                                    ) { FolderSmallIcon(aqua, 24.dp) }
+                                    ) { FolderSmallIcon(aqua, 27.dp) }
                                     QuickTile(
                                         modifier = Modifier.weight(1f),
                                         label = "Clipboard",
@@ -668,11 +1041,11 @@ private fun EasyConnectScreen(
                                         border = borderCol,
                                         txt = txt,
                                         onClick = {
-                                            val peer = peers.firstOrNull()
+                                            val peer = primaryPeer
                                             if (peer != null) sendClipboardToPeer(peer)
-                                            else statusText = "Pair a device first"
+                                            else if (peers.isEmpty()) activeTab = 3 else pickingPeer = true
                                         },
-                                    ) { ClipIcon(aqua, 24.dp) }
+                                    ) { ClipIcon(aqua, 27.dp) }
                                 }
                             }
                         }
@@ -701,130 +1074,142 @@ private fun EasyConnectScreen(
                     }
                 }
 
-                // ACTIVITY TAB
-                if (activeTab == 0) {
-                    item { Text("Activity", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = txt) }
+                if (page == 0) {
+                    item { PageHeader("Activity", statusText, txt, sub, aqua) }
                     item {
-                        GlassCard(cardBg, borderCol) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("Latest status", fontWeight = FontWeight.SemiBold, color = txt)
-                                Text(statusText, fontSize = 13.sp, color = sub)
-                                Text("History retained locally for 7 days.", fontSize = 12.sp, color = sub)
+                        OutlinedTextField(search, { search = it }, Modifier.fillMaxWidth(),
+                            singleLine = true, placeholder = { Text("Search activity") }, shape = RoundedCornerShape(14.dp))
+                    }
+                    item {
+                        Row(Modifier.fillMaxWidth().glassSurface(cardBg, borderCol, 20.dp)) {
+                            listOf("All", "Sent", "Received").forEachIndexed { index, name ->
+                                val selected = direction == index
+                                Text(name, Modifier.weight(1f).clip(CircleShape)
+                                    .background(if (selected) accent else Color.Transparent)
+                                    .clickable { direction = index }.padding(vertical = 10.dp),
+                                    textAlign = TextAlign.Center, color = if (selected) Color.White else txt)
                             }
                         }
                     }
+                    item {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            OutlinedButton(onClick = { completedOnly = !completedOnly }) {
+                                Text(if (completedOnly) "Completed" else "All statuses", color = txt)
+                            }
+                            OutlinedButton(onClick = { days = when (days) {7 -> 1; 1 -> 3; else -> 7} }) {
+                                Text(if (days == 1) "Last 24 hours" else "Last $days days", color = txt)
+                            }
+                        }
+                    }
+                    val recent = activityRows.filter {
+                        (direction == 0 || it.sent == (direction == 1)) &&
+                            (!completedOnly || it.status == "ok") &&
+                            it.whenMs >= System.currentTimeMillis() - days * 86400000L &&
+                            (it.peer + " " + it.status + " " + it.summary).contains(search, ignoreCase = true)
+                    }
+                    if (recent.isEmpty()) item { Text(historyNotice ?: "No matching transfers", color = sub) }
+                    recent.groupBy { it.day }.forEach { (day, rows) ->
+                        item { Text(day, fontSize = 17.sp, color = txt, fontWeight = FontWeight.Bold) }
+                        items(rows) { row ->
+                            GlassCard(cardBg, borderCol) {
+                                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    if (row.sent) SendIcon(aqua, 20.dp) else FolderSmallIcon(aqua, 20.dp)
+                                    Column(Modifier.weight(1f)) {
+                                        Text(row.summary, color = txt, fontWeight = FontWeight.Bold)
+                                        Text(row.peer, color = sub, fontSize = 13.sp)
+                                        Text(row.time, color = sub, fontSize = 12.sp)
+                                        if (row.status == "ok") Text(row.rate, color = aqua, fontSize = 12.sp)
+                                    }
+                                    Text(if (row.status == "ok") "✓ Completed" else row.status,
+                                        Modifier.border(1.dp, aqua, CircleShape).padding(8.dp, 4.dp), fontSize = 12.sp, color = aqua)
+                                }
+                            }
+                        }
+                    }
+                    item { Text("History is kept for 7 days.", Modifier.fillMaxWidth(), textAlign = TextAlign.Center, color = sub) }
                 }
 
                 // TRANSFERS TAB
-                if (activeTab == 1) {
-                    item { Text("Transfers", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = txt) }
+                if (page == 1) {
+                    item { Text("Active Transfers", fontSize = 29.sp, fontWeight = FontWeight.Bold, color = txt) }
                     item {
-                        GlassCard(cardBg, borderCol) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text(
-                                    if (listenerPort > 0) "Receiver active on UDP $listenerPort" else "Receiver stopped",
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = txt,
-                                )
-                                Text(statusText, fontSize = 13.sp, color = sub)
-                                Button(
-                                    onClick = {
-                                        if (listenerPort == 0) {
-                                            onMulticastNeeded(true)
-                                            worker.execute {
-                                                val bound = NativeBridge.nativeStartListener(stateDir, inboxDir, 0)
-                                                context.mainExecutor.execute {
-                                                    listenerPort = if (bound > 0) bound else 0
-                                                    statusText = if (bound > 0) "Receiver active on port $bound" else "Failed to start"
-                                                }
-                                            }
-                                        } else {
-                                            NativeBridge.nativeStopListener()
-                                            onMulticastNeeded(false)
-                                            listenerPort = 0
-                                            statusText = "Listener stopped"
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(22.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                ) {
-                                    Text(if (listenerPort == 0) "Start Receiver" else "Stop Receiver")
+                        stats?.let { SendBanner(it, cardBg, aqua, txt, sub) { stats = null; statusText = "Ready" } }
+                            ?: GlassCard(cardBg, borderCol) {
+                                Text("No outgoing transfers", Modifier.padding(18.dp), color = txt, fontSize = 16.sp)
+                            }
+                    }
+                    item {
+                        GlassCard(cardBg, borderCol, onClick = { settingsPanel = "Privacy & visibility" }) {
+                            Row(Modifier.fillMaxWidth().padding(17.dp), verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                NavGlyph("Transfers", aqua, 24.dp)
+                                Column(Modifier.weight(1f)) {
+                                    Text(if (listenerPort > 0) "Ready to send and receive" else "Receiving off", color = txt, fontWeight = FontWeight.SemiBold)
+                                    Text("Receiving permissions", color = sub, fontSize = 13.sp)
                                 }
+                                ChevronIcon(sub, 14.dp)
                             }
                         }
                     }
                 }
 
                 // DEVICES TAB
-                if (activeTab == 3) {
-                    item { Text("Devices", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = txt) }
+                if (page == 3) {
+                    item { PageHeader("Devices", statusText, txt, sub, aqua) }
                     item {
-                        GlassCard(cardBg, borderCol) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("Pair with Windows PC", fontWeight = FontWeight.SemiBold, color = txt)
-                                OutlinedTextField(
-                                    value = qrInput,
-                                    onValueChange = { qrInput = it },
-                                    label = { Text("Paste QR invite JSON") },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    maxLines = 3,
-                                )
-                                Button(
-                                    enabled = qrInput.trim().startsWith("{"),
-                                    shape = RoundedCornerShape(22.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                    onClick = {
-                                        val payload = qrInput.trim()
-                                        pairingActive = true
-                                        statusText = "Connecting over mTLS 1.3..."
-                                        worker.execute {
-                                            val res = JSONObject(NativeBridge.nativePairJoin(stateDir, payload))
-                                            val refreshed = parsePeers(NativeBridge.nativeListPeers(stateDir))
-                                            context.mainExecutor.execute {
-                                                pairingActive = false
-                                                peers = refreshed
-                                                val code = res.optString("code")
-                                                statusText = if (res.optBoolean("ok")) {
-                                                    "${res.optString("message")} · Code: $code"
-                                                } else {
-                                                    "Pair failed: ${res.optString("message")}"
-                                                }
-                                                if (res.optBoolean("ok")) qrInput = ""
-                                            }
-                                        }
-                                    },
-                                ) {
-                                    Text("Pair Device")
+                        GlassCard(cardBg, borderCol, onClick = { draft = deviceName; renameId = "" }) {
+                            Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(deviceName, color = txt, fontWeight = FontWeight.SemiBold)
+                                    Text("This phone", fontSize = 13.sp, color = sub)
                                 }
+                                Text("Rename", color = aqua)
                             }
                         }
                     }
                     items(peers, key = { it.deviceId }) { peer ->
-                        GlassCard(cardBg, borderCol) {
+                        var expanded by remember { mutableStateOf(false) }
+                        GlassCard(cardBg, aqua, onClick = { expanded = !expanded }) {
                             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text("${peer.name} (${peer.os})", fontWeight = FontWeight.SemiBold, color = txt)
-                                Text(
-                                    "${peer.deviceId} · ${peer.lastAddr ?: "no cached addr"}",
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    color = sub,
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    val phone = peer.os in listOf("android","ios")
+                                    val art = if (phone) {
+                                        if (isDark) R.drawable.phone_dark else R.drawable.phone_light
+                                    } else if (isDark) R.drawable.laptop_dark else R.drawable.laptop_light
+                                    ReferenceArt(art, Modifier.width(if (phone) 45.dp else 88.dp).height(60.dp))
+                                    Column(Modifier.weight(1f)) {
+                                        Text(peer.name, fontSize = 18.sp, fontWeight = FontWeight.Bold, color = txt)
+                                        Text(peer.os.replaceFirstChar { it.uppercase() } + if (peer.alwaysReceive) " · Always receive" else " · Ask every time", color = sub)
+                                    }
+                                    ChevronIcon(aqua, 16.dp)
+                                }
+                                if (expanded) {
+                                    Text("Incoming files", fontWeight = FontWeight.SemiBold, color = txt)
+                                    listOf(false to "Ask every time", true to "Always receive").forEach { (allow, label) ->
+                                        Row(Modifier.fillMaxWidth().clickable {
                                             worker.execute {
-                                                val ok = NativeBridge.nativeSetReceivePermission(stateDir, peer.deviceId, true)
+                                                val ok = NativeBridge.nativeSetReceivePermission(stateDir, peer.deviceId, allow)
+                                                val updated = parsePeers(NativeBridge.nativeListPeers(stateDir))
                                                 context.mainExecutor.execute {
-                                                    statusText = if (ok) "Auto-accept enabled for ${peer.name}" else "Failed"
+                                                    peers = updated
+                                                    statusText = if (ok) "Permissions saved" else "Couldn’t change permissions"
                                                 }
                                             }
-                                        },
-                                        shape = RoundedCornerShape(18.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                    ) { Text("Auto-accept") }
+                                        }.padding(vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            androidx.compose.material3.RadioButton(peer.alwaysReceive == allow, onClick = null)
+                                            Text(label, Modifier.padding(start = 10.dp), color = txt)
+                                        }
+                                    }
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        OutlinedButton(onClick = { draft = peer.name; renameId = peer.deviceId }) { Text("Rename") }
                                     OutlinedButton(onClick = {
                                         worker.execute {
                                             NativeBridge.nativeRevokePeer(stateDir, peer.deviceId)
+                                            if (prefs.getString("easyclipPeer", null) == peer.deviceId) {
+                                                prefs.edit().remove("easyclipPeer").remove("easyclipSince").apply()
+                                                context.mainExecutor.execute { easyClipId = null }
+                                            }
                                             val refreshed = parsePeers(NativeBridge.nativeListPeers(stateDir))
                                             context.mainExecutor.execute {
                                                 peers = refreshed
@@ -832,46 +1217,6 @@ private fun EasyConnectScreen(
                                             }
                                         }
                                     }) { Text("Forget") }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // SETTINGS TAB — EXACTLY 2 THEMES: LIGHT & DARK!
-                if (activeTab == 4) {
-                    item { Text("Settings", fontSize = 28.sp, fontWeight = FontWeight.Bold, color = txt) }
-                    item {
-                        GlassCard(cardBg, borderCol) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(16.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("Theme", fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = txt)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    if (!isDark) {
-                                        Button(
-                                            onClick = { onToggleTheme(false) },
-                                            shape = RoundedCornerShape(20.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                        ) { Text("Light") }
-                                        OutlinedButton(
-                                            onClick = { onToggleTheme(true) },
-                                            shape = RoundedCornerShape(20.dp),
-                                        ) { Text("Dark", color = txt) }
-                                    } else {
-                                        OutlinedButton(
-                                            onClick = { onToggleTheme(false) },
-                                            shape = RoundedCornerShape(20.dp),
-                                        ) { Text("Light", color = txt) }
-                                        Button(
-                                            onClick = { onToggleTheme(true) },
-                                            shape = RoundedCornerShape(20.dp),
-                                            colors = ButtonDefaults.buttonColors(containerColor = accent),
-                                        ) { Text("Dark") }
                                     }
                                 }
                             }
@@ -879,19 +1224,154 @@ private fun EasyConnectScreen(
                     }
                     item {
                         GlassCard(cardBg, borderCol) {
-                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(deviceName, fontWeight = FontWeight.SemiBold, color = txt)
-                                Text("ID: $deviceId", fontFamily = FontFamily.Monospace, fontSize = 12.sp, color = sub)
-                                Text("Keys: $keystoreLabel", fontSize = 12.sp, color = sub)
-                                Text("Local transfers · No account or cloud required", fontSize = 12.sp, color = sub)
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    LinkIcon(aqua, 24.dp)
+                                    Text("Pair device", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = txt)
+                                }
+                                Text("Enter the code shown in EasyConnect on your PC. Use the same Wi-Fi network.", color = sub)
+                                OutlinedTextField(
+                                    value = codeInput,
+                                    onValueChange = { codeInput = it.filter { c -> c in '0'..'9' }.take(8) },
+                                    label = { Text("8-digit code") }, singleLine = true,
+                                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
+                                        keyboardType = androidx.compose.ui.text.input.KeyboardType.NumberPassword),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text("Enter PC address manually", color = aqua, modifier = Modifier.clickable { manual = !manual }.padding(vertical = 6.dp))
+                                if (manual) OutlinedTextField(serverAddress, { serverAddress = it }, singleLine = true,
+                                    label = { Text("PC address and port") })
+                                Button(
+                                    enabled = !pairingActive && codeInput.length == 8,
+                                    shape = RoundedCornerShape(22.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = accent),
+                                    onClick = {
+                                        val payload = codeInput
+                                        val address = if (manual) serverAddress.trim() else ""
+                                        onMulticastNeeded(true)
+                                        pairingActive = true
+                                        statusText = "Finding your PC…"
+                                        worker.execute {
+                                            val res = JSONObject(NativeBridge.nativePairJoin(stateDir, payload, address))
+                                            val refreshed = parsePeers(NativeBridge.nativeListPeers(stateDir))
+                                            context.mainExecutor.execute {
+                                                pairingActive = false
+                                                peers = refreshed
+                                                statusText = if (res.optBoolean("ok")) res.optString("message")
+                                                    else "Pair failed: ${res.optString("message")}"
+                                                codeInput = ""
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Text(if (pairingActive) "Connecting…" else "Pair device")
+                                }
+                            }
+                        }
+                    }
+
+                }
+
+                if (page == 4) {
+                    item { PageHeader("Settings", statusText, txt, sub, aqua) }
+                    val options = listOf(
+                        "Appearance" to if (isDark) "Dark · Glass" else "Light · Glass",
+                        "Performance" to if (performance) "High Performance" else "Balanced",
+                        "Storage" to if (internal) "Private internal storage" else "Downloads",
+                        "Startup & background" to if (background) "Receive while minimized" else "Only while open",
+                        "Privacy & visibility" to if (receive) "Paired devices" else "Receiving off",
+                        "Notifications" to if (alerts) "Transfer requests and completion" else "Off",
+                        "Clipboard" to if (!clipboard) "Off" else syncPeer?.let { "EasyClip · ${it.name}" } ?: "Manual sharing",
+                        "About" to "EasyConnect"
+                    )
+                    items(options) { (name, detail) ->
+                        GlassCard(cardBg, borderCol, onClick = { settingsPanel = name }) {
+                            Column(Modifier.animateContentSize().padding(horizontal = 16.dp, vertical = 10.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                                    when (name) {
+                                        "Storage" -> FolderSmallIcon(aqua, 23.dp)
+                                        "Clipboard" -> ClipIcon(aqua, 23.dp)
+                                        "Privacy & visibility" -> NavGlyph("Devices", aqua, 23.dp)
+                                        else -> PreferenceIcon(name, aqua)
+                                    }
+                                    Column(Modifier.weight(1f)) {
+                                        Text(name, fontSize = 16.sp, fontWeight = FontWeight.Bold, color = txt)
+                                        Text(detail, fontSize = 12.sp, color = sub)
+                                    }
+                                    ChevronIcon(sub, 14.dp)
+                                }
+
                             }
                         }
                     }
                 }
-
                 item { Spacer(Modifier.height(10.dp)) }
             }
+            }
         }
+    }
+}
+
+private data class SendStats(val peer: String, val total: Long, val sent: Long = 0L,
+    val speed: Double = 0.0, val elapsed: Long = 0L, val finished: Boolean = false)
+
+private fun amount(bytes: Long) = when {
+    bytes >= 1_000_000_000 -> "%.2f GB".format(bytes / 1e9)
+    bytes >= 1_000_000 -> "%.1f MB".format(bytes / 1e6)
+    bytes >= 1000 -> "%.1f KB".format(bytes / 1000.0)
+    else -> "$bytes B"
+}
+
+@Composable
+private fun SendBanner(stats: SendStats, bg: Color, aqua: Color, txt: Color, sub: Color, dismiss: () -> Unit) {
+    val fraction = if (stats.finished) 1f else (stats.sent.toFloat() / stats.total.coerceAtLeast(1)).coerceIn(0f, 1f)
+    val progress by androidx.compose.animation.core.animateFloatAsState(fraction, tween(190), label = "Sent bytes")
+    GlassCard(bg, aqua) {
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Box(Modifier.size(36.dp).background(aqua.copy(alpha = .14f), CircleShape), contentAlignment = Alignment.Center) {
+                    SendIcon(aqua, 20.dp)
+                }
+                Column(Modifier.weight(1f)) {
+                    Text(if (stats.finished) "Sent to ${stats.peer}" else "Sending to ${stats.peer}",
+                        fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = txt, fontWeight = FontWeight.Bold)
+                    Text(if (stats.finished) amount(stats.sent) else "${amount(stats.sent)} of ${amount(stats.total)}", color = sub, fontSize = 13.sp)
+                }
+                if (stats.finished) androidx.compose.material3.TextButton(onClick = dismiss) { Text("Done", color = aqua) }
+                else Text("${(fraction * 100).toInt()}%", fontWeight = FontWeight.Bold, color = aqua, fontSize = 18.sp)
+            }
+            val bar = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape)
+            if (!stats.finished && stats.sent == 0L) androidx.compose.material3.LinearProgressIndicator(
+                modifier = bar, color = aqua, trackColor = aqua.copy(alpha = .14f))
+            else Box(bar.background(aqua.copy(alpha = .12f))) {
+                Box(Modifier.fillMaxWidth(progress).height(7.dp).background(tealFill(), CircleShape))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text(when {
+                    stats.finished && stats.speed > 0 -> "Avg %.1f MB/s".format(stats.speed)
+                    stats.finished -> "Complete"
+                    stats.speed > 0 -> "%.1f MB/s".format(stats.speed)
+                    stats.sent > 0 -> "Sending…"
+                    else -> "Connecting…"
+                },
+                    color = aqua, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                Text(when {
+                    stats.finished -> "%.2f s transfer".format(stats.elapsed / 1000.0)
+                    fraction == 1f -> "Verifying"
+                    stats.speed > 0 -> "About ${kotlin.math.ceil((stats.total - stats.sent) / (stats.speed * 1e6)).toLong()} s left"
+                    stats.sent > 0 -> "Estimating…"
+                    else -> "Waiting for device"
+                }, fontSize = 13.sp, color = sub)
+            }
+        }
+    }
+}
+
+@Composable
+private fun OptionSwitch(title: String, checked: Boolean, change: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), fontSize = 15.sp)
+        androidx.compose.material3.Switch(checked, onCheckedChange = change)
     }
 }
 
@@ -904,9 +1384,7 @@ private fun GlassCard(
 ) {
     val mod = Modifier
         .fillMaxWidth()
-        .clip(RoundedCornerShape(22.dp))
-        .background(bg)
-        .border(1.dp, border, RoundedCornerShape(22.dp))
+        .glassSurface(bg, border, 18.dp)
         .let { if (onClick != null) it.clickable { onClick() } else it }
     Box(modifier = mod) { content() }
 }
@@ -923,10 +1401,8 @@ private fun QuickTile(
 ) {
     Column(
         modifier = modifier
-            .height(92.dp)
-            .clip(RoundedCornerShape(18.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(18.dp))
+            .heightIn(min = 89.dp)
+            .glassSurface(bg, border, 18.dp)
             .clickable { onClick() }
             .padding(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -952,72 +1428,92 @@ private fun BottomNavItem(
     sub: Color,
     onClick: () -> Unit,
 ) {
-    val col = if (selected) aqua else sub
+    val col by animateColorAsState(if (selected) Color.White else sub, tween(160), label = "tab")
     Column(
         modifier = Modifier
             .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) EcPalette.DarkAccent else Color.Transparent)
             .clickable { onClick() }
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        NavGlyph(label, col, 18.dp)
+        NavGlyph(label, if (selected) Color.White else aqua, 21.dp)
         Spacer(Modifier.height(2.dp))
-        Text(label, fontSize = 10.sp, color = col, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+        Text(label, fontSize = 11.sp, color = col, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
     }
 }
 
-@Composable
-private fun FolderHeroIllustration(isDark: Boolean) {
-    val back = if (isDark) Color(0xFF1A4952) else Color(0xFFCDEEEB)
-    val sheet = if (isDark) Color(0xFF3CE0C9) else Color(0xFF4FD6C6)
-    val front = if (isDark) Color(0xDD215560) else Color(0xEAFFFFFF)
-    val edge = if (isDark) Color(0x667CEEE0) else Color(0x33008B8D)
-    Box(modifier = Modifier.size(width = 160.dp, height = 112.dp)) {
-        Box(
-            Modifier
-                .offset(x = 16.dp, y = 4.dp)
-                .size(width = 56.dp, height = 24.dp)
-                .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp))
-                .background(back)
-        )
-        Box(
-            Modifier
-                .offset(x = 16.dp, y = 16.dp)
-                .size(width = 128.dp, height = 86.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(back)
-                .border(1.dp, edge, RoundedCornerShape(18.dp))
-        )
-        Box(
-            Modifier
-                .offset(x = 30.dp, y = 20.dp)
-                .size(width = 100.dp, height = 74.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(sheet)
-        )
-        Box(
-            Modifier
-                .offset(x = 20.dp, y = 32.dp)
-                .size(width = 120.dp, height = 70.dp)
-                .clip(RoundedCornerShape(18.dp))
-                .background(front)
-                .border(1.2.dp, edge, RoundedCornerShape(18.dp))
-        )
-    }
+private fun tealFill() = Brush.verticalGradient(
+    listOf(Color(0xFF32D6CB), Color(0xFF009E99), Color(0xFF007775))
+)
+
+private fun Modifier.glassSurface(base: Color, edge: Color, radius: Dp): Modifier {
+    val shape = RoundedCornerShape(radius)
+    val shine = if (base.red > .5f) .60f else .20f
+    return clip(shape)
+        .background(base)
+        .background(Brush.verticalGradient(listOf(Color.White.copy(alpha = shine * .45f), Color.Transparent,
+            Color.Transparent, Color.White.copy(alpha = shine * .4f))))
+        .background(Brush.linearGradient(listOf(Color.White.copy(alpha = shine), Color.Transparent,
+            Color(0x1150D7D6), Color.White.copy(alpha = shine / 2))))
+        .border(1.dp, Brush.linearGradient(listOf(Color.White.copy(alpha = .92f), edge, edge.copy(alpha = .38f), edge)), shape)
 }
 
 @Composable
-private fun LaptopHero(isDark: Boolean, aqua: Color) {
-    Box(
-        modifier = Modifier
-            .size(54.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(if (isDark) Color(0xFF173840) else Color(0xFFE4F4F3)),
-        contentAlignment = Alignment.Center,
-    ) {
-        Canvas(Modifier.size(30.dp)) {
-            drawRoundRect(aqua, Offset(3f, 5f), Size(size.width - 6f, size.height - 12f), CornerRadius(3f, 3f), style = Stroke(2.2f))
-            drawLine(aqua, Offset(0f, size.height - 4f), Offset(size.width, size.height - 4f), strokeWidth = 2.6f, cap = StrokeCap.Round)
+private fun ReferenceArt(resource: Int, modifier: Modifier) {
+    Image(painterResource(resource), contentDescription = null, contentScale = ContentScale.FillBounds,
+        modifier = modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+            .drawWithContent {
+                drawContent()
+                val fade = if (resource == R.drawable.wave_dark || resource == R.drawable.wave_light) .26f else .08f
+                val edges = arrayOf(0f to Color.Transparent, fade to Color.Black, 1f - fade to Color.Black, 1f to Color.Transparent)
+                drawRect(Brush.horizontalGradient(*edges), blendMode = BlendMode.DstIn)
+                drawRect(Brush.verticalGradient(*edges), blendMode = BlendMode.DstIn)
+            })
+}
+
+@Composable
+private fun PreferenceIcon(name: String, color: Color) {
+    Canvas(Modifier.size(23.dp)) {
+        val w = size.width
+        val stroke = Stroke(1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+        when (name) {
+            "Startup & background" -> {
+                drawArc(color, -55f, 290f, false, Offset(w*.09f,w*.1f), Size(w*.82f,w*.82f), style = stroke)
+                drawLine(color, Offset(w*.5f,0f), Offset(w*.5f,w*.42f), stroke.width, StrokeCap.Round)
+            }
+            "Performance" -> {
+                val bolt = Path().apply {
+                    moveTo(.6f*w, .04f*w); lineTo(.12f*w,.56f*w); lineTo(.45f*w,.56f*w)
+                    lineTo(.36f*w,.96f*w); lineTo(.88f*w,.41f*w); lineTo(.55f*w,.41f*w); close()
+                }
+                drawPath(bolt, color, style = stroke)
+            }
+            "Notifications" -> {
+                val bell = Path().apply {
+                    moveTo(.1f*w,.75f*w)
+                    cubicTo(.3f*w,.55f*w,0f,.12f*w,.5f*w,.12f*w)
+                    cubicTo(w,.12f*w,.7f*w,.55f*w,.9f*w,.75f*w)
+                    close()
+                }
+                drawPath(bell,color,style=stroke)
+                drawCircle(color,.07f*w,Offset(.5f*w,.91f*w))
+            }
+            "Appearance" -> {
+                drawArc(color, 90f, 290f, false, Offset(.06f*w,.06f*w),Size(.88f*w,.88f*w),style=stroke)
+                val notch = Path().apply {
+                    moveTo(.5f*w,.94f*w); cubicTo(.24f*w,.72f*w,.44f*w,.52f*w,.91f*w,.65f*w)
+                }
+                drawPath(notch,color,style=stroke)
+                drawCircle(color,.064f*w,Offset(.26f*w,.48f*w))
+                drawCircle(color,.064f*w,Offset(.44f*w,.28f*w))
+                drawCircle(color,.064f*w,Offset(.7f*w,.36f*w))
+            }
+            else -> {
+                drawCircle(color, .44f*w, style=stroke)
+                drawCircle(color,.06f*w,Offset(.5f*w,.3f*w))
+                drawLine(color,Offset(.5f*w,.48f*w),Offset(.5f*w,.72f*w),stroke.width,StrokeCap.Round)
+            }
         }
     }
 }
@@ -1026,7 +1522,7 @@ private fun LaptopHero(isDark: Boolean, aqua: Color) {
 private fun NavGlyph(label: String, color: Color, sz: Dp) {
     Canvas(Modifier.size(sz)) {
         val w = size.width; val h = size.height
-        val s = Stroke(width = 2.1f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val s = Stroke(width = 1.9.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
         when (label) {
             "Activity" -> {
                 val path = Path().apply {
@@ -1036,16 +1532,30 @@ private fun NavGlyph(label: String, color: Color, sz: Dp) {
                 drawPath(path, color, style = s)
             }
             "Transfers" -> {
-                drawLine(color, Offset(w * 0.3f, h * 0.15f), Offset(w * 0.3f, h * 0.85f), 2.1f, StrokeCap.Round)
-                drawLine(color, Offset(w * 0.7f, h * 0.15f), Offset(w * 0.7f, h * 0.85f), 2.1f, StrokeCap.Round)
+                val arrows = Path().apply {
+                    moveTo(w*.09f,h*.36f); lineTo(w*.3f,h*.15f); lineTo(w*.48f,h*.36f)
+                    moveTo(w*.52f,h*.64f); lineTo(w*.7f,h*.85f); lineTo(w*.91f,h*.64f)
+                }
+                drawPath(arrows,color,style=s)
+                drawLine(color, Offset(w * 0.3f, h * 0.15f), Offset(w * 0.3f, h * 0.85f), 1.9.dp.toPx(), StrokeCap.Round)
+                drawLine(color, Offset(w * 0.7f, h * 0.15f), Offset(w * 0.7f, h * 0.85f), 1.9.dp.toPx(), StrokeCap.Round)
             }
             "Devices" -> {
                 drawRoundRect(color, Offset(2f, 3f), Size(w - 4f, h * 0.65f), CornerRadius(3f, 3f), style = s)
-                drawLine(color, Offset(0f, h * 0.86f), Offset(w, h * 0.86f), 2.2f, StrokeCap.Round)
+                drawLine(color, Offset(0f, h * 0.86f), Offset(w, h * 0.86f), 2.dp.toPx(), StrokeCap.Round)
             }
             else -> {
-                drawCircle(color, radius = w * 0.32f, style = s)
-                drawCircle(color, radius = w * 0.10f)
+                val gear = Path()
+                repeat(32) { index ->
+                    val angle = index * Math.PI / 16
+                    val radius = if (index % 4 in 1..2) .45f else .35f
+                    val x = w * (.5f + radius * kotlin.math.cos(angle).toFloat())
+                    val y = h * (.5f + radius * kotlin.math.sin(angle).toFloat())
+                    if (index == 0) gear.moveTo(x,y) else gear.lineTo(x,y)
+                }
+                gear.close()
+                drawPath(gear,color,style=s)
+                drawCircle(color, radius = w * .13f, style = s)
             }
         }
     }
@@ -1060,20 +1570,30 @@ private fun SendIcon(color: Color, sz: Dp) {
             lineTo(size.width * 0.58f, size.height * 0.9f)
             lineTo(size.width * 0.44f, size.height * 0.56f)
             close()
+            moveTo(size.width*.44f, size.height*.56f)
+            lineTo(size.width*.9f, size.height*.12f)
         }
-        drawPath(path, color, style = Stroke(2.2f, join = StrokeJoin.Round))
+        drawPath(path, color, style = Stroke(2.dp.toPx(), join = StrokeJoin.Round))
     }
 }
 
 @Composable
 private fun QrIcon(color: Color, sz: Dp) {
     Canvas(Modifier.size(sz)) {
-        val s = Stroke(2.1f)
-        val q = size.width * 0.36f
-        drawRoundRect(color, Offset(1f, 1f), Size(q, q), CornerRadius(2f, 2f), style = s)
-        drawRoundRect(color, Offset(size.width - q - 1f, 1f), Size(q, q), CornerRadius(2f, 2f), style = s)
-        drawRoundRect(color, Offset(1f, size.height - q - 1f), Size(q, q), CornerRadius(2f, 2f), style = s)
-        drawRect(color, Offset(size.width - q + 2f, size.height - q + 2f), Size(q - 4f, q - 4f))
+        val w = size.width
+        val style = Stroke(2.dp.toPx(),cap=StrokeCap.Round,join=StrokeJoin.Round)
+        for (i in listOf(.05f,.95f)) for (j in listOf(.05f,.95f)) {
+            val x = if (i < .5f) 1 else -1
+            val y = if (j < .5f) 1 else -1
+            val corner = Path().apply {
+                moveTo((i + x*.2f)*w, j*w)
+                lineTo(i*w,j*w)
+                lineTo(i*w,(j + y*.2f)*w)
+            }
+            drawPath(corner,color,style=style)
+            drawRoundRect(color,Offset((i+x*.14f)*w - if(x<0) .22f*w else 0f,
+                (j+y*.14f)*w - if(y<0) .22f*w else 0f), Size(.22f*w,.22f*w),CornerRadius(3f),style=style)
+        }
     }
 }
 
@@ -1085,21 +1605,21 @@ private fun ChevronIcon(color: Color, sz: Dp) {
             lineTo(size.width * 0.7f, size.height * 0.5f)
             lineTo(size.width * 0.3f, size.height * 0.8f)
         }
-        drawPath(p, color, style = Stroke(2.4f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawPath(p, color, style = Stroke(2.3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 
 @Composable
 private fun PhotoIcon(color: Color, sz: Dp) {
     Canvas(Modifier.size(sz)) {
-        drawRoundRect(color, Offset(1f, 2f), Size(size.width - 2f, size.height - 4f), CornerRadius(4f, 4f), style = Stroke(2.2f))
+        drawRoundRect(color, Offset(1f, 2f), Size(size.width - 2f, size.height - 4f), CornerRadius(4f, 4f), style = Stroke(2.dp.toPx()))
         drawCircle(color, radius = size.width * 0.1f, center = Offset(size.width * 0.32f, size.height * 0.35f))
         val p = Path().apply {
             moveTo(3f, size.height * 0.78f); lineTo(size.width * 0.42f, size.height * 0.46f)
             lineTo(size.width * 0.65f, size.height * 0.68f); lineTo(size.width * 0.8f, size.height * 0.54f)
             lineTo(size.width - 3f, size.height * 0.78f)
         }
-        drawPath(p, color, style = Stroke(2f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        drawPath(p, color, style = Stroke(1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
 
@@ -1111,23 +1631,23 @@ private fun FolderSmallIcon(color: Color, sz: Dp) {
             lineTo(size.width * 0.5f, size.height * 0.34f); lineTo(size.width - 2f, size.height * 0.34f)
             lineTo(size.width - 2f, size.height * 0.82f); lineTo(2f, size.height * 0.82f); close()
         }
-        drawPath(p, color, style = Stroke(2.2f, join = StrokeJoin.Round))
+        drawPath(p, color, style = Stroke(2.dp.toPx(), join = StrokeJoin.Round))
     }
 }
 
 @Composable
 private fun ClipIcon(color: Color, sz: Dp) {
     Canvas(Modifier.size(sz)) {
-        drawRoundRect(color, Offset(4f, 5f), Size(size.width - 8f, size.height - 7f), CornerRadius(3f, 3f), style = Stroke(2.2f))
+        drawRoundRect(color, Offset(4f, 5f), Size(size.width - 8f, size.height - 7f), CornerRadius(3f, 3f), style = Stroke(2.dp.toPx()))
         drawRoundRect(color, Offset(size.width * 0.3f, 2f), Size(size.width * 0.4f, 6f), CornerRadius(2f, 2f), style = Stroke(2f))
     }
 }
 
 @Composable
 private fun LinkIcon(color: Color, sz: Dp) {
-    Canvas(Modifier.size(sz)) {
-        drawRoundRect(color, Offset(2f, size.height * 0.34f), Size(size.width * 0.55f, size.height * 0.32f), CornerRadius(8f, 8f), style = Stroke(2.2f))
-        drawRoundRect(color, Offset(size.width * 0.43f, size.height * 0.34f), Size(size.width * 0.55f, size.height * 0.32f), CornerRadius(8f, 8f), style = Stroke(2.2f))
+    Canvas(Modifier.size(sz).graphicsLayer { rotationZ = -45f }) {
+        drawRoundRect(color, Offset(2f, size.height * 0.34f), Size(size.width * 0.55f, size.height * 0.32f), CornerRadius(8f, 8f), style = Stroke(2.dp.toPx()))
+        drawRoundRect(color, Offset(size.width * 0.43f, size.height * 0.34f), Size(size.width * 0.55f, size.height * 0.32f), CornerRadius(8f, 8f), style = Stroke(2.dp.toPx()))
     }
 }
 
@@ -1141,6 +1661,7 @@ private fun parsePeers(json: String): List<PeerItem> = runCatching {
                     deviceId = o.getString("device_id"),
                     name = o.getString("name"),
                     os = o.optString("os", "unknown"),
+                    alwaysReceive = o.optBoolean("always_receive"),
                     lastAddr = if (o.isNull("last_addr")) null else o.optString("last_addr"),
                 )
             )
@@ -1162,16 +1683,17 @@ private fun queryUriMeta(context: Context, uri: Uri): Pair<String, Long> = runCa
 }.getOrDefault("shared_file" to -1L)
 
 private fun copyUriToCache(context: Context, uri: Uri): File? = runCatching {
-    val name = context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-        ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-        ?.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-        ?.ifBlank { null }
-        ?: "shared_file"
-    val outFile = File(context.cacheDir, name)
-    context.contentResolver.openInputStream(uri)?.use { input ->
-        FileOutputStream(outFile).use { output -> input.copyTo(output) }
-    } ?: return null
-    outFile
+    val input = context.contentResolver.openInputStream(uri) ?: return null
+    input.use {
+        val outFile = File.createTempFile("ec-send-", ".tmp", context.cacheDir)
+        try {
+            FileOutputStream(outFile).use { output -> input.copyTo(output, 256 * 1024) }
+            outFile
+        } catch (e: Exception) {
+            outFile.delete()
+            throw e
+        }
+    }
 }.getOrNull()
 
 private fun readThermalLabel(context: Context): String = runCatching {
@@ -1190,3 +1712,52 @@ private fun readThermalLabel(context: Context): String = runCatching {
     val tenths = batt?.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1) ?: -1
     "therm=$thermal temp=${if (tenths >= 0) "${tenths / 10.0}C" else "n/a"}"
 }.getOrDefault("therm=err temp=n/a")
+
+@Composable
+private fun PageHeader(title: String, status: String, text: Color, secondary: Color, aqua: Color) {
+    Column(Modifier.padding(start = 6.dp, bottom = 6.dp)) {
+        Text(title, fontSize = 30.sp, fontWeight = FontWeight.Bold, color = text)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+            Box(Modifier.size(10.dp).clip(CircleShape).background(aqua))
+            Text(status, color = secondary, fontSize = 15.sp)
+        }
+    }
+}
+
+private data class ActivityRow(val peer: String, val sent: Boolean, val whenMs: Long, val status: String, val summary: String, val rate: String) {
+    private val local = java.time.Instant.ofEpochMilli(whenMs).atZone(java.time.ZoneId.systemDefault())
+    val day = when (local.toLocalDate()) {
+        java.time.LocalDate.now() -> "Today"
+        java.time.LocalDate.now().minusDays(1) -> "Yesterday"
+        else -> local.toLocalDate().toString()
+    }
+    val time = local.format(java.time.format.DateTimeFormatter.ofPattern("h:mm a"))
+}
+
+private fun loadActivity(stateDir: String, names: Map<String, String>): List<ActivityRow> {
+    val file = File(stateDir, "easyconnect.db")
+    if (!file.exists()) return emptyList()
+    val cutoff = System.currentTimeMillis() / 1000 - 7 * 86400
+    return android.database.sqlite.SQLiteDatabase.openDatabase(
+        file.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READONLY
+    ).use { db ->
+        db.rawQuery(
+            """SELECT peer_id,direction,completed_at_unix,status,item_count,total_bytes,bytes_per_sec
+               FROM transfer_history WHERE completed_at_unix >= ? ORDER BY completed_at_unix DESC""",
+            arrayOf(cutoff.toString())
+        ).use { rows ->
+            buildList {
+                while (rows.moveToNext()) {
+                    val sent = rows.getString(1) == "send"
+                    val peer = names[rows.getString(0)] ?: "Unknown device"
+                    val count = rows.getInt(4)
+                    val size = "%.2f MB".format(rows.getLong(5) / 1_000_000.0)
+                    add(ActivityRow(if (sent) "Sent to $peer" else "Received from $peer", sent,
+                        rows.getLong(2) * 1000, rows.getString(3),
+                        if (count == 1) "1 item · $size" else "$count items · $size",
+                        if (rows.isNull(6)) "Speed unavailable" else "Avg %.1f MB/s".format(rows.getLong(6) / 1e6)))
+                }
+            }
+        }
+    }
+}
