@@ -1,0 +1,49 @@
+#define Version "0.1.0"
+[Setup]
+AppId=EasySystem.EasyConnect
+AppName=EasyConnect
+AppVersion={#Version}
+AppPublisher=EasySystem
+AppSupportURL=https://github.com/Ummad-mk/EasyConnect/issues
+DefaultDirName={localappdata}\Programs\EasyConnect
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+MinVersion=10.0
+DisableProgramGroupPage=yes
+WizardStyle=modern
+SetupIconFile=..\assests\easyconnect-transparent.ico
+UninstallDisplayIcon={app}\easyconnect-ui.exe
+OutputDir=..\target\installers
+OutputBaseFilename=EasyConnect-{#Version}-Windows-x64-Setup
+Compression=lzma2
+SolidCompression=yes
+RestartApplications=no
+
+[Tasks]
+Name: desktop; Description: "Create a desktop shortcut"; Flags: unchecked
+
+[Files]
+Source: "..\target\release\easyconnect-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\easyconnect-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+
+[Icons]
+Name: "{userprograms}\EasyConnect"; Filename: "{app}\easyconnect-ui.exe"
+Name: "{userdesktop}\EasyConnect"; Filename: "{app}\easyconnect-ui.exe"; Tasks: desktop
+
+[Run]
+Filename: "{app}\easyconnect-ui.exe"; Description: "Launch EasyConnect"; Flags: postinstall nowait skipifsilent
+
+[Code]
+procedure CurUninstallStepChanged(Step: TUninstallStep);
+var
+  Key, Cmd: String;
+begin
+  if Step = usUninstall then begin
+    Key := 'Software\Classes\*\shell\EasyConnectSend';
+    if RegQueryStringValue(HKCU, Key + '\command', '', Cmd) then
+      if CompareText(Cmd, ExpandConstant('"{app}\easyconnect-ui.exe" --share "%1"')) = 0 then
+        RegDeleteKeyIncludingSubkeys(HKCU, Key);
+  end;
+end;
