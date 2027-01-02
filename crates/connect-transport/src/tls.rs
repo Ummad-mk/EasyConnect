@@ -105,7 +105,7 @@ impl ClientCertVerifier for PinnedFingerprintVerifier {
     }
 }
 
-fn transport_config() -> Arc<quinn::TransportConfig> {
+fn transport_config() -> quinn::TransportConfig {
     let mut cfg = quinn::TransportConfig::default();
     // Use BBR with a LAN-sized initial window so short/medium videos skip slow-start ramp.
     let mut bbr = quinn::congestion::BbrConfig::default();
@@ -113,11 +113,17 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     cfg.congestion_controller_factory(Arc::new(bbr));
     cfg.stream_receive_window(quinn::VarInt::from_u32(16 << 20));
     cfg.receive_window(quinn::VarInt::from_u32(64 << 20));
-    cfg.send_window(64 << 20);
+    // Leave headroom for ACK delays on Android hotspot uploads.
+    if cfg!(target_os = "android") {
+        cfg.initial_rtt(Duration::from_millis(20));
+        cfg.send_window(4 << 20);
+    } else {
+        cfg.send_window(2 << 20);
+    }
     cfg.max_concurrent_uni_streams(quinn::VarInt::from_u32(16));
     cfg.keep_alive_interval(Some(Duration::from_secs(5)));
     cfg.max_idle_timeout(Some(quinn::VarInt::from_u32(30_000).into()));
-    Arc::new(cfg)
+    cfg
 }
 
 pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig> {
@@ -131,7 +137,7 @@ pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|e| ConnectError::Transport(format!("QUIC server crypto: {e}")))?;
     let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(Arc::new(transport_config()));
     Ok(cfg)
 }
 
@@ -147,7 +153,7 @@ pub fn client_config(me: &Identity) -> Result<quinn::ClientConfig> {
     let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
         .map_err(|e| ConnectError::Transport(format!("QUIC client crypto: {e}")))?;
     let mut cfg = quinn::ClientConfig::new(Arc::new(quic_crypto));
-    cfg.transport_config(transport_config());
+    cfg.transport_config(Arc::new(transport_config()));
     Ok(cfg)
 }
 

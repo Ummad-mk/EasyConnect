@@ -31,8 +31,19 @@ impl TransportEndpoint {
     pub fn bind(bind_addr: SocketAddr, identity: Arc<Identity>) -> Result<Self> {
         let server_cfg = tls::server_config(&identity)?;
         let client_cfg = tls::client_config(&identity)?;
-        let mut endpoint = quinn::Endpoint::server(server_cfg, bind_addr)
-            .map_err(|e| ConnectError::Transport(format!("bind QUIC endpoint: {e}")))?;
+        // Absorb short scheduling stalls without dropping bursts in the OS UDP queue.
+        // Android may cap these requests. Keep its defaults if it refuses either one.
+        let socket = std::net::UdpSocket::bind(bind_addr)?;
+        let opts = socket2::SockRef::from(&socket);
+        let _ = opts.set_recv_buffer_size(4 << 20);
+        let _ = opts.set_send_buffer_size(2 << 20);
+        let mut endpoint = quinn::Endpoint::new(
+            Default::default(),
+            Some(server_cfg),
+            socket,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .map_err(|e| ConnectError::Transport(format!("bind QUIC endpoint: {e}")))?;
         endpoint.set_default_client_config(client_cfg);
         Ok(Self { endpoint, identity })
     }
@@ -73,6 +84,42 @@ impl TransportEndpoint {
         Ok((conn, peer_fp))
     }
 
+    /// Try alternate routes only before submitting an offer. An ambiguous final
+    /// acknowledgement must never result in a second copy on the receiver.
+    pub async fn connect_preferred(
+        &self,
+        mut addresses: Vec<SocketAddr>,
+        fingerprint: &Fingerprint,
+    ) -> Result<quinn::Connection> {
+        addresses.retain(|a| {
+            a.is_ipv4() && !a.ip().is_unspecified() && !a.ip().is_multicast() && a.port() != 0
+        });
+        let mut seen = std::collections::HashSet::new();
+        addresses.retain(|a| seen.insert(*a));
+        #[cfg(windows)]
+        addresses.sort_by_cached_key(|a| std::cmp::Reverse(link_bps(*a)));
+        addresses.truncate(5);
+        let mut last =
+            ConnectError::Transport("No usable peer address. Check the local network.".into());
+        let count = addresses.len();
+        for (i, address) in addresses.into_iter().enumerate() {
+            let attempt = self.connect(address, Some(fingerprint));
+            let result = if i + 1 == count {
+                attempt.await
+            } else {
+                match tokio::time::timeout(Duration::from_millis(900), attempt).await {
+                    Ok(result) => result,
+                    Err(_) => continue,
+                }
+            };
+            match result {
+                Ok((conn, _)) => return Ok(conn),
+                Err(err) => last = err,
+            }
+        }
+        Err(last)
+    }
+
     /// Accept the next incoming QUIC connection and extract the peer's verified certificate fingerprint.
     pub async fn accept(&self) -> Option<Result<(quinn::Connection, Fingerprint)>> {
         let incoming = self.endpoint.accept().await?;
@@ -95,4 +142,27 @@ impl TransportEndpoint {
     pub async fn wait_idle(&self) {
         let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
     }
+}
+
+/// The adapter rate is a route hint, not measured application throughput.
+#[cfg(windows)]
+pub fn link_bps(address: SocketAddr) -> u64 {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetBestInterface, GetIfEntry2, MIB_IF_ROW2,
+    };
+    let std::net::IpAddr::V4(ip) = address.ip() else {
+        return 0;
+    };
+    let mut row = MIB_IF_ROW2::default();
+    // SAFETY: both API calls write into live, initialized fields of the local row.
+    unsafe {
+        if GetBestInterface(u32::from_ne_bytes(ip.octets()), &mut row.InterfaceIndex) != 0
+            || GetIfEntry2(&mut row) != 0
+            || row.OperStatus != 1
+            || row.TransmitLinkSpeed == u64::MAX
+        {
+            return 0;
+        }
+    }
+    row.TransmitLinkSpeed
 }
