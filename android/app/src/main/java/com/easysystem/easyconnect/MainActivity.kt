@@ -16,12 +16,24 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.*
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.composed
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.heightIn
@@ -809,8 +821,9 @@ private fun EasyConnectScreen(
 
     val launch = remember { androidx.compose.animation.core.Animatable(if (reduceMotion) 1f else 0f) }
     LaunchedEffect(reduceMotion) {
-        if (reduceMotion) launch.snapTo(1f) else launch.animateTo(1f, tween(450, easing = androidx.compose.animation.core.LinearOutSlowInEasing))
+        if (reduceMotion) launch.snapTo(1f) else launch.animateTo(1f, tween(340, easing = androidx.compose.animation.core.FastOutSlowInEasing))
     }
+    CompositionLocalProvider(LocalReduceMotion provides reduceMotion) {
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -848,11 +861,15 @@ private fun EasyConnectScreen(
                     ) {
                         BottomNavItem("Activity", activeTab == 0, aqua, sub) { activeTab = 0 }
                         BottomNavItem("Transfers", activeTab == 1, aqua, sub) { activeTab = 1 }
+                        val sendInteraction = remember { MutableInteractionSource() }
+                        val sendHaptic = LocalHapticFeedback.current
                         Box(
                             modifier = Modifier
+                                .applePressScale(sendInteraction, pressedScale = 0.94f)
                                 .clip(RoundedCornerShape(18.dp))
                                 .background(if (activeTab == 2) tealFill() else Brush.verticalGradient(listOf(cardBg, tileBg)))
-                                .clickable {
+                                .clickable(interactionSource = sendInteraction, indication = null) {
+                                    sendHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     if (activeTab == 2 && peers.isNotEmpty()) {
                                         chooseFiles()
                                     } else {
@@ -876,9 +893,9 @@ private fun EasyConnectScreen(
             AnimatedContent(targetState = activeTab, modifier = Modifier.padding(padding), label = "Page", transitionSpec = {
                 val sign = if (targetState > initialState) 1 else -1
                 if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None
-                else (slideInHorizontally(spring(dampingRatio = 1f, stiffness = 380f)) { sign * it / 9 } +
-                    fadeIn(tween(190))) togetherWith (slideOutHorizontally(tween(175)) { -sign * it / 13 } +
-                    fadeOut(tween(125)))
+                else (slideInHorizontally(spring(dampingRatio = 1f, stiffness = 420f)) { sign * it / 10 } +
+                    fadeIn(tween(180))) togetherWith (slideOutHorizontally(spring(dampingRatio = 1f, stiffness = 420f)) { -sign * it / 10 } +
+                    fadeOut(tween(130)))
             }) { page ->
             LazyColumn(
                 modifier = Modifier.fillMaxSize()
@@ -1336,6 +1353,30 @@ private fun EasyConnectScreen(
             }
         }
     }
+    }
+}
+
+private val LocalReduceMotion = staticCompositionLocalOf { false }
+
+/**
+ * Apple-design instant pointer-down tactile press scale (critically damped, interruptible).
+ * Honors [LocalReduceMotion] strictly.
+ */
+private fun Modifier.applePressScale(
+    interactionSource: MutableInteractionSource,
+    pressedScale: Float = 0.965f,
+): Modifier = composed {
+    val reduceMotion = LocalReduceMotion.current
+    val pressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (pressed && !reduceMotion) pressedScale else 1f,
+        animationSpec = spring(dampingRatio = 1f, stiffness = 900f),
+        label = "applePressScale",
+    )
+    this.graphicsLayer {
+        scaleX = scale
+        scaleY = scale
+    }
 }
 
 private data class SendStats(val peer: String, val total: Long, val sent: Long = 0L,
@@ -1350,13 +1391,49 @@ private fun amount(bytes: Long) = when {
 
 @Composable
 private fun SendBanner(stats: SendStats, bg: Color, aqua: Color, txt: Color, sub: Color, dismiss: () -> Unit) {
+    val reduceMotion = LocalReduceMotion.current
+    val haptic = LocalHapticFeedback.current
+    LaunchedEffect(stats.finished) {
+        if (stats.finished) {
+            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        }
+    }
     val fraction = if (stats.finished) 1f else (stats.sent.toFloat() / stats.total.coerceAtLeast(1)).coerceIn(0f, 1f)
-    val progress by androidx.compose.animation.core.animateFloatAsState(fraction, tween(190), label = "Sent bytes")
+    val progress by animateFloatAsState(
+        targetValue = fraction,
+        animationSpec = if (reduceMotion) tween(1) else spring(dampingRatio = 1f, stiffness = 260f),
+        label = "Sent bytes",
+    )
+    val pulse = if (!stats.finished && !reduceMotion) {
+        val inf = rememberInfiniteTransition(label = "sendPulse")
+        inf.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+            label = "pulseAlpha",
+        ).value
+    } else 1f
+
     GlassCard(bg, aqua) {
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
+        Column(Modifier.fillMaxWidth().animateContentSize(spring(dampingRatio = 1f, stiffness = 420f)).padding(16.dp), verticalArrangement = Arrangement.spacedBy(11.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(Modifier.size(36.dp).background(aqua.copy(alpha = .14f), CircleShape), contentAlignment = Alignment.Center) {
-                    SendIcon(aqua, 20.dp)
+                Box(
+                    Modifier
+                        .size(36.dp)
+                        .background(aqua.copy(alpha = if (stats.finished) .22f else .14f * pulse + .06f), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AnimatedContent(
+                        targetState = stats.finished,
+                        transitionSpec = {
+                            if (reduceMotion) EnterTransition.None togetherWith ExitTransition.None
+                            else (scaleIn(spring(dampingRatio = 0.72f, stiffness = 460f)) + fadeIn(tween(150))) togetherWith fadeOut(tween(100))
+                        },
+                        label = "sendStateIcon",
+                    ) { done ->
+                        if (done) Text("✓", color = aqua, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        else SendIcon(aqua, 20.dp)
+                    }
                 }
                 Column(Modifier.weight(1f)) {
                     Text(if (stats.finished) "Sent to ${stats.peer}" else "Sending to ${stats.peer}",
@@ -1408,10 +1485,20 @@ private fun GlassCard(
     onClick: (() -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val haptic = LocalHapticFeedback.current
     val mod = Modifier
         .fillMaxWidth()
+        .let { if (onClick != null) it.applePressScale(interaction) else it }
         .glassSurface(bg, border, 18.dp)
-        .let { if (onClick != null) it.clickable { onClick() } else it }
+        .let {
+            if (onClick != null) {
+                it.clickable(interactionSource = interaction, indication = null) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
+                }
+            } else it
+        }
     Box(modifier = mod) { content() }
 }
 
@@ -1425,11 +1512,17 @@ private fun QuickTile(
     onClick: () -> Unit,
     icon: @Composable () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val haptic = LocalHapticFeedback.current
     Column(
         modifier = modifier
             .heightIn(min = 89.dp)
+            .applePressScale(interaction, pressedScale = 0.955f)
             .glassSurface(bg, border, 18.dp)
-            .clickable { onClick() }
+            .clickable(interactionSource = interaction, indication = null) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
             .padding(8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
@@ -1454,16 +1547,39 @@ private fun BottomNavItem(
     sub: Color,
     onClick: () -> Unit,
 ) {
-    val col by animateColorAsState(if (selected) Color.White else sub, tween(160), label = "tab")
+    val reduceMotion = LocalReduceMotion.current
+    val interaction = remember { MutableInteractionSource() }
+    val haptic = LocalHapticFeedback.current
+    val col by animateColorAsState(
+        targetValue = if (selected) Color.White else sub,
+        animationSpec = if (reduceMotion) tween(1) else spring(dampingRatio = 1f, stiffness = 420f),
+        label = "tab",
+    )
+    val pillBg by animateColorAsState(
+        targetValue = if (selected) EcPalette.DarkAccent else Color.Transparent,
+        animationSpec = if (reduceMotion) tween(1) else spring(dampingRatio = 1f, stiffness = 420f),
+        label = "tabBg",
+    )
+    val iconScale by animateFloatAsState(
+        targetValue = if (selected && !reduceMotion) 1.07f else 1f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 460f),
+        label = "tabIconScale",
+    )
     Column(
         modifier = Modifier
+            .applePressScale(interaction, pressedScale = 0.94f)
             .clip(RoundedCornerShape(14.dp))
-            .background(if (selected) EcPalette.DarkAccent else Color.Transparent)
-            .clickable { onClick() }
+            .background(pillBg)
+            .clickable(interactionSource = interaction, indication = null) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                onClick()
+            }
             .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        NavGlyph(label, if (selected) Color.White else aqua, 21.dp)
+        Box(Modifier.graphicsLayer { scaleX = iconScale; scaleY = iconScale }) {
+            NavGlyph(label, if (selected) Color.White else aqua, 21.dp)
+        }
         Spacer(Modifier.height(2.dp))
         Text(label, fontSize = 11.sp, color = col, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
     }

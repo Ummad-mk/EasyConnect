@@ -7,6 +7,7 @@ mod explorer;
 mod icons;
 mod ipc_client;
 mod model;
+mod motion;
 mod settings;
 mod theme_bridge;
 
@@ -974,6 +975,7 @@ impl EasyConnectView {
                                 .font_weight(FontWeight::SEMIBOLD)
                         })
                         .hover(|s| s.bg(to_hsla(p.hover)))
+                        .active(|s| s.opacity(motion::PRESS_OPACITY))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.tab = t;
                             if !v.busy {
@@ -1093,103 +1095,129 @@ impl EasyConnectView {
         let oid_accept = offer.offer_id.clone();
         let oid_decline = offer.offer_id.clone();
 
-        Some(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .p(px(14.))
-                .mb(px(12.))
-                .rounded(px(16.))
-                .bg(glass(p.dark))
-                .border_1()
-                .border_color(to_hsla(p.accent))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_hsla(p.text))
-                                .child(format!("Incoming from {}", offer.peer_name)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(to_hsla(p.text_secondary))
-                                .child(format!(
-                                    "{} item(s) · {}",
-                                    offer.item_count,
-                                    format_bytes(offer.total_bytes)
-                                )),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(self.pill_btn(
-                            ("btn-decline", 0),
-                            "Decline",
-                            false,
-                            cx.listener(move |_, _, _, cx| {
-                                let id = oid_decline.clone();
-                                let t = cx
-                                    .background_executor()
-                                    .spawn(async move { ipc_client::decide_offer(id, false) });
-                                cx.spawn(async move |this, cx| {
-                                    let result = t.await;
-                                    let _ = this.update(cx, |v, cx| {
-                                        v.status_note = Some(match result {
-                                            Ok(IpcResponse::OfferDecided { .. }) => {
-                                                "Declined incoming transfer.".into()
-                                            }
-                                            Ok(IpcResponse::Error { message }) | Err(message) => {
-                                                message
-                                            }
-                                            _ => "Could not update request".into(),
-                                        });
-                                        v.refresh_agent(cx);
+        let banner = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .p(px(14.))
+            .mb(px(12.))
+            .rounded(px(16.))
+            .bg(glass(p.dark))
+            .border_1()
+            .border_color(to_hsla(p.accent))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child({
+                        let dot = div().size(px(10.)).rounded_full().bg(to_hsla(p.accent));
+                        if self.motion {
+                            dot.with_animation(
+                                ("offer-pulse", self.snapshot.pending_offers.len()),
+                                Animation::new(std::time::Duration::from_millis(1400))
+                                    .repeat()
+                                    .with_easing(pulsating_between(0.35, 1.0)),
+                                |el, a| el.opacity(a),
+                            )
+                            .into_any_element()
+                        } else {
+                            dot.into_any_element()
+                        }
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(p.text))
+                                    .child(format!("Incoming from {}", offer.peer_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(to_hsla(p.text_secondary))
+                                    .child(format!(
+                                        "{} item(s) · {}",
+                                        offer.item_count,
+                                        format_bytes(offer.total_bytes)
+                                    )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(self.pill_btn(
+                        ("btn-decline", 0),
+                        "Decline",
+                        false,
+                        cx.listener(move |_, _, _, cx| {
+                            let id = oid_decline.clone();
+                            let t = cx
+                                .background_executor()
+                                .spawn(async move { ipc_client::decide_offer(id, false) });
+                            cx.spawn(async move |this, cx| {
+                                let result = t.await;
+                                let _ = this.update(cx, |v, cx| {
+                                    v.status_note = Some(match result {
+                                        Ok(IpcResponse::OfferDecided { .. }) => {
+                                            "Declined incoming transfer.".into()
+                                        }
+                                        Ok(IpcResponse::Error { message }) | Err(message) => {
+                                            message
+                                        }
+                                        _ => "Could not update request".into(),
                                     });
-                                })
-                                .detach();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(self.pill_btn(
-                            ("btn-accept", 0),
-                            "Accept",
-                            true,
-                            cx.listener(move |_, _, _, cx| {
-                                let id = oid_accept.clone();
-                                let t = cx
-                                    .background_executor()
-                                    .spawn(async move { ipc_client::decide_offer(id, true) });
-                                cx.spawn(async move |this, cx| {
-                                    let result = t.await;
-                                    let _ = this.update(cx, |v, cx| {
-                                        v.status_note = Some(match result {
-                                            Ok(IpcResponse::OfferDecided { .. }) => {
-                                                "Accepted incoming transfer.".into()
-                                            }
-                                            Ok(IpcResponse::Error { message }) | Err(message) => {
-                                                message
-                                            }
-                                            _ => "Could not update request".into(),
-                                        });
-                                        v.refresh_agent(cx);
+                                    v.refresh_agent(cx);
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(self.pill_btn(
+                        ("btn-accept", 0),
+                        "Accept",
+                        true,
+                        cx.listener(move |_, _, _, cx| {
+                            let id = oid_accept.clone();
+                            let t = cx
+                                .background_executor()
+                                .spawn(async move { ipc_client::decide_offer(id, true) });
+                            cx.spawn(async move |this, cx| {
+                                let result = t.await;
+                                let _ = this.update(cx, |v, cx| {
+                                    v.status_note = Some(match result {
+                                        Ok(IpcResponse::OfferDecided { .. }) => {
+                                            "Accepted incoming transfer.".into()
+                                        }
+                                        Ok(IpcResponse::Error { message }) | Err(message) => {
+                                            message
+                                        }
+                                        _ => "Could not update request".into(),
                                     });
-                                })
-                                .detach();
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .into_any_element(),
-        )
+                                    v.refresh_agent(cx);
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        }),
+                    )),
+            );
+
+        Some(motion::enter_rise(
+            banner,
+            ("offer-enter", self.snapshot.pending_offers.len()),
+            self.motion,
+            -8.0,
+            motion::PANEL_MS,
+        ))
     }
 
     fn render_send(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1263,6 +1291,11 @@ impl EasyConnectView {
             .items_center()
             .justify_center()
             .gap(px(0.))
+            .drag_over::<ExternalPaths>(move |s, _, _, _| {
+                s.border_2()
+                    .border_color(to_hsla(p.accent))
+                    .bg(to_hsla(p.selection))
+            })
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 let dropped: Vec<PathBuf> = paths.paths().to_vec();
                 if !dropped.is_empty() {
@@ -2234,6 +2267,7 @@ impl EasyConnectView {
                                 .h(px(6.))
                                 .rounded_full()
                                 .bg(to_hsla(p.tile_bg))
+                                .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
@@ -2246,11 +2280,12 @@ impl EasyConnectView {
                                                 (end as usize).wrapping_mul(37).wrapping_add(idx),
                                             ),
                                             Animation::new(std::time::Duration::from_millis(
-                                                if motion { 170 } else { 1 },
-                                            )),
+                                                if motion { motion::PROGRESS_MS } else { 1 },
+                                            ))
+                                            .with_easing(ease_out_quint()),
                                             move |d, t| {
                                                 d.w(relative(if motion {
-                                                    start + (frac - start) * (1. - (1. - t).powi(2))
+                                                    start + (frac - start) * t
                                                 } else {
                                                     frac
                                                 }))
@@ -2855,6 +2890,14 @@ impl EasyConnectView {
                 FontWeight::MEDIUM
             })
             .text_color(to_hsla(if active { p.accent_text } else { p.text }))
+            .hover(move |s| {
+                if active {
+                    s.opacity(0.92)
+                } else {
+                    s.bg(to_hsla(p.hover))
+                }
+            })
+            .active(|s| s.opacity(motion::PRESS_OPACITY))
             .cursor_pointer()
             .on_click(on_click)
             .child(label)
@@ -2991,48 +3034,42 @@ impl Render for EasyConnectView {
                                     )
                                     .flex()
                                     .flex_col()
-                                    .child(body)
-                                    .with_animation(
+                                    .child(motion::enter_slide_flex(
+                                        body,
                                         ("tab-slide", self.tab as usize),
-                                        Animation::new(std::time::Duration::from_millis(
-                                            if self.motion { 310 } else { 1 },
-                                        )),
-                                        move |d, t| {
-                                            let remaining =
-                                                (1. + 7. * t) * (-7. * t).exp() * (1. - t);
-                                            d.relative().left(px(slide * 34. * remaining)).opacity(
-                                                if slide == 0. {
-                                                    1.
-                                                } else {
-                                                    1. - 0.42 * remaining
-                                                },
-                                            )
-                                        },
-                                    ),
+                                        self.motion,
+                                        slide,
+                                    )),
                             )
                             .when_some(self.status_note.clone(), |d, note| {
-                                d.child(
+                                let note_key = note.len();
+                                d.child(motion::enter_rise(
                                     div()
                                         .pt(px(8.))
                                         .text_size(px(11.))
                                         .text_color(to_hsla(p.text_secondary))
                                         .child(note),
-                                )
+                                    ("status-note-in", note_key),
+                                    self.motion,
+                                    5.0,
+                                    motion::TOAST_MS,
+                                ))
                             }),
                     ),
             )
             .with_animation(
                 "app-entry",
                 Animation::new(std::time::Duration::from_millis(if self.motion {
-                    390
+                    motion::PANEL_MS
                 } else {
                     1
-                })),
+                }))
+                .with_easing(ease_out_quint()),
                 {
                     let motion = self.motion;
                     move |d, t| {
-                        let rest = if motion { (1. - t).powi(4) } else { 0. };
-                        d.opacity(1. - rest * 0.72).relative().top(px(16. * rest))
+                        let rest = if motion { 1. - t } else { 0. };
+                        d.opacity(1. - rest * 0.72).relative().top(px(10. * rest))
                     }
                 },
             )

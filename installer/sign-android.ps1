@@ -8,7 +8,7 @@ $password = Join-Path $private 'password.dpapi'
 $signer = Join-Path $env:ANDROID_HOME 'build-tools\35.0.0\apksigner.bat'
 $inputApk = Join-Path $root 'android\app\build\outputs\apk\release\app-release-unsigned.apk'
 $output = Join-Path $root 'target\installers'
-$apk = Join-Path $output 'EasyConnect-0.7.1-Android-arm64.apk'
+$apk = Join-Path $output 'EasyConnect-0.7.2-Android-arm64.apk'
 if (!(Test-Path -LiteralPath $inputApk) -or !(Test-Path -LiteralPath $signer)) {
     throw 'Build the unsigned release APK and install Android build tools 35.0.0 first.'
 }
