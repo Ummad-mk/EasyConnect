@@ -13,6 +13,8 @@ name = "easyconnect-ui"
 path = "src/main.rs"
 
 [dependencies]
+dirs = "6"
+chrono = "0.4"
 connect-core.workspace = true
 connect-ipc.workspace = true
 connect-theme.workspace = true
@@ -24,3 +26,6 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg.workspace = true
+
+[build-dependencies]
+embed-resource = "3"

@@ -1,16 +1,16 @@
 //! Non-blocking named-pipe client adapter talking to `easyconnect-agent`.
-//! Every call runs off the GPUI UI thread; never polls while idle.
+//! Every call runs off the GPUI UI thread; frequent progress reads are limited to active jobs.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use connect_core::{Capability, PermissionDecision, Visibility};
+use connect_core::{Capability, Visibility};
 use connect_ipc::{ConsentDecision, IpcRequest, IpcResponse, SurfaceOwner};
 
 use crate::model::AgentSnapshot;
 
 const TIMEOUT: Duration = Duration::from_millis(800);
 
-fn request(req: &IpcRequest) -> Result<IpcResponse, String> {
+pub(crate) fn request(req: &IpcRequest) -> Result<IpcResponse, String> {
     #[cfg(target_os = "windows")]
     {
         let pipe = connect_ipc::win_pipe::current_pipe_name();
@@ -31,6 +31,19 @@ pub fn req_id(prefix: &str) -> String {
     format!("{prefix}-{nanos}")
 }
 
+// The listener recreates the pipe after each request. Retry only idempotent reads.
+pub(crate) fn snapshot_read(req: &IpcRequest) -> Result<IpcResponse, String> {
+    let mut result = request(req);
+    for delay in [15, 50] {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        result = request(req);
+    }
+    result
+}
+
 pub fn fetch_snapshot() -> AgentSnapshot {
     let Ok(IpcResponse::Status {
         device_id,
@@ -39,19 +52,45 @@ pub fn fetch_snapshot() -> AgentSnapshot {
         active_sessions,
         listening_port,
         ..
-    }) = request(&IpcRequest::Status)
+    }) = snapshot_read(&IpcRequest::Status)
     else {
         return AgentSnapshot::default();
     };
-    let peers = match request(&IpcRequest::ListPeers) {
-        Ok(IpcResponse::Peers { peers }) => peers,
+    let peers = match snapshot_read(&IpcRequest::ListPeers) {
+        Ok(IpcResponse::Peers { peers }) => peers.into_iter().filter(|p| p.trusted).collect(),
         _ => Vec::new(),
     };
-    let history = match request(&IpcRequest::History { limit: 40 }) {
+    let mut easyclip = std::collections::HashSet::new();
+    let receive = peers
+        .iter()
+        .filter(|p| p.trusted)
+        .filter_map(|peer| {
+            let device_id = peer.id.to_string();
+            let IpcResponse::Permissions { entries, .. } =
+                snapshot_read(&IpcRequest::GetPermissions {
+                    device_id: device_id.clone(),
+                })
+                .ok()?
+            else {
+                return None;
+            };
+            if entries.iter().any(|e| {
+                e.capability == Capability::ClipboardReceive
+                    && e.decision == connect_core::PermissionDecision::Allow
+            }) {
+                easyclip.insert(device_id.clone());
+            }
+            let value = entries
+                .iter()
+                .find(|e| e.capability == Capability::TransferReceive)?;
+            Some((device_id, value.decision))
+        })
+        .collect();
+    let history = match snapshot_read(&IpcRequest::History { limit: 40 }) {
         Ok(IpcResponse::History { items }) => items,
         _ => Vec::new(),
     };
-    let pending_offers = match request(&IpcRequest::ListPendingOffers {
+    let pending_offers = match snapshot_read(&IpcRequest::ListPendingOffers {
         request_id: req_id("offers"),
     }) {
         Ok(IpcResponse::PendingOffers { offers, .. }) => offers,
@@ -65,6 +104,12 @@ pub fn fetch_snapshot() -> AgentSnapshot {
         active_sessions,
         listening_port,
         peers,
+        receive,
+        easyclip,
+        local_jobs: match snapshot_read(&IpcRequest::ListLocalSends) {
+            Ok(IpcResponse::LocalSends { jobs }) => jobs,
+            _ => Vec::new(),
+        },
         history,
         pending_offers,
     }
@@ -100,18 +145,6 @@ pub fn decide_offer(offer_id: String, accept: bool) -> Result<IpcResponse, Strin
     })
 }
 
-pub fn set_receive_permission(device_id: String, allow: bool) -> Result<IpcResponse, String> {
-    request(&IpcRequest::SetPermission {
-        device_id,
-        capability: Capability::TransferReceive,
-        decision: if allow {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Prompt
-        },
-    })
-}
-
 pub fn revoke_peer(device_id: String) -> Result<IpcResponse, String> {
     request(&IpcRequest::Revoke { device_id })
 }
@@ -125,7 +158,7 @@ pub fn cancel_transfer(transfer_id: String) -> Result<IpcResponse, String> {
 }
 
 /// Spawn sibling `easyconnect-agent.exe listen` detached when the user clicks Start Agent.
-pub fn spawn_agent_listener() -> Result<(), String> {
+pub fn spawn_agent_listener(hidden: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let dir = exe.parent().ok_or("missing executable parent")?;
     #[cfg(target_os = "windows")]
@@ -133,10 +166,16 @@ pub fn spawn_agent_listener() -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     let agent = dir.join("easyconnect-agent");
     if !agent.is_file() {
-        return Err(format!("Agent binary not found next to UI: {}", agent.display()));
+        return Err(format!(
+            "Agent binary not found next to UI: {}",
+            agent.display()
+        ));
     }
     let mut cmd = std::process::Command::new(agent);
     cmd.args(["listen", "--bind", "0.0.0.0:44550"]);
+    if hidden {
+        cmd.args(["--visibility", "off"]);
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

@@ -195,6 +195,9 @@ pub struct AgentSnapshot {
     pub active_sessions: usize,
     pub listening_port: Option<u16>,
     pub peers: Vec<PeerSummary>,
+    pub local_jobs: Vec<connect_ipc::LocalSendSummary>,
+    pub easyclip: std::collections::HashSet<String>,
+    pub receive: HashMap<String, connect_core::PermissionDecision>,
     pub history: Vec<TransferHistoryItem>,
     pub pending_offers: Vec<PendingOfferDto>,
 }
@@ -209,6 +212,9 @@ impl Default for AgentSnapshot {
             active_sessions: 0,
             listening_port: None,
             peers: Vec::new(),
+            receive: HashMap::new(),
+            easyclip: Default::default(),
+            local_jobs: Vec::new(),
             history: Vec::new(),
             pending_offers: Vec::new(),
         }
@@ -278,6 +284,14 @@ impl TransferTracker {
         true
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.rows.contains_key(id)
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.rows.remove(id);
+    }
+
     pub fn active(&self) -> Vec<ActiveTransferRow> {
         let mut v: Vec<_> = self.rows.values().cloned().collect();
         v.sort_by_key(|a| std::cmp::Reverse(a.revision));
@@ -285,7 +299,10 @@ impl TransferTracker {
     }
 
     pub fn count(&self) -> usize {
-        self.rows.values().filter(|r| !is_terminal(&r.state)).count()
+        self.rows
+            .values()
+            .filter(|r| !is_terminal(&r.state))
+            .count()
     }
 }
 
@@ -403,6 +420,7 @@ mod tests {
         let now = 10_000_000i64;
         let items = vec![
             TransferHistoryItem {
+                bytes_per_sec: None,
                 transfer_id: "old".into(),
                 peer_id: "p1".into(),
                 direction: "send".into(),
@@ -413,6 +431,7 @@ mod tests {
                 completed_at_unix: now - HISTORY_RETENTION_SECS - 10,
             },
             TransferHistoryItem {
+                bytes_per_sec: None,
                 transfer_id: "recent-send".into(),
                 peer_id: "p1".into(),
                 direction: "send".into(),
@@ -423,6 +442,7 @@ mod tests {
                 completed_at_unix: now - 3600,
             },
             TransferHistoryItem {
+                bytes_per_sec: None,
                 transfer_id: "recent-recv".into(),
                 peer_id: "p1".into(),
                 direction: "receive".into(),
@@ -469,7 +489,10 @@ mod tests {
     fn progress_never_reaches_full_before_completed() {
         assert!(progress_fraction(100, 100, &TransferStateDto::Transferring) < 1.0);
         assert!(progress_fraction(100, 100, &TransferStateDto::Verifying) < 1.0);
-        assert_eq!(progress_fraction(100, 100, &TransferStateDto::Completed), 1.0);
+        assert_eq!(
+            progress_fraction(100, 100, &TransferStateDto::Completed),
+            1.0
+        );
         assert_eq!(progress_fraction(0, 0, &TransferStateDto::Queued), 0.0);
     }
 }

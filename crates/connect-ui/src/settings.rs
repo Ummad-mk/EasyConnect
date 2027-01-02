@@ -117,6 +117,12 @@ pub struct UiSettings {
     pub version: u32,
     #[serde(default)]
     pub app_theme: AppTheme,
+    #[serde(default = "default_opacity")]
+    pub opacity: u8,
+    #[serde(default = "default_highlight")]
+    pub highlight: u8,
+    #[serde(default)]
+    pub frosted: bool,
     #[serde(default)]
     pub startup_mode: StartupMode,
     #[serde(default)]
@@ -129,6 +135,13 @@ pub struct UiSettings {
     pub completion_sound: bool,
     #[serde(default)]
     pub favorite_peers: Vec<String>,
+}
+
+fn default_opacity() -> u8 {
+    88
+}
+fn default_highlight() -> u8 {
+    64
 }
 
 fn default_version() -> u32 {
@@ -148,8 +161,9 @@ pub fn default_state_dir() -> PathBuf {
 }
 
 fn default_receive_dir() -> String {
-    default_state_dir()
-        .join("Received")
+    dirs::download_dir()
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or_else(|| default_state_dir().join("Received"))
         .to_string_lossy()
         .into_owned()
 }
@@ -163,6 +177,9 @@ impl Default for UiSettings {
         Self {
             version: UI_SETTINGS_VERSION,
             app_theme: AppTheme::Dark,
+            opacity: default_opacity(),
+            highlight: default_highlight(),
+            frosted: false,
             startup_mode: StartupMode::default(),
             performance_profile: PerformanceProfile::HighPerformance,
             visibility_mode: VisibilityMode::default(),
@@ -179,7 +196,13 @@ impl UiSettings {
         let Ok(raw) = std::fs::read_to_string(path) else {
             return Self::default();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        let mut settings: Self = serde_json::from_str(&raw).unwrap_or_default();
+        if PathBuf::from(&settings.receive_dir) == default_state_dir().join("Received")
+            || settings.receive_dir.is_empty()
+        {
+            settings.receive_dir = default_receive_dir();
+        }
+        settings
     }
 
     pub fn save(&self) -> Result<(), String> {

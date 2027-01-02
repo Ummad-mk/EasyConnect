@@ -978,6 +978,7 @@ dependencies = [
  "connect-theme",
  "connect-transfer",
  "connect-transport",
+ "dirs 6.0.0",
  "serde_json",
  "tokio",
  "tracing",
@@ -1106,6 +1107,7 @@ name = "connect-transport"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "bytes",
  "connect-clipboard",
  "connect-core",
  "connect-identity",
@@ -1115,17 +1117,22 @@ dependencies = [
  "quinn",
  "ring",
  "rustls",
+ "socket2 0.6.7",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "connect-ui"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "connect-core",
  "connect-ipc",
  "connect-theme",
+ "dirs 6.0.0",
+ "embed-resource",
  "gpui-kit",
  "image",
  "rfd",

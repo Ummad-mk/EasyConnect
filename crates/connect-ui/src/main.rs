@@ -13,9 +13,13 @@ mod theme_bridge;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use connect_core::{DeviceOs, Visibility};
+use chrono::{DateTime, Local};
+use connect_core::{Capability, DeviceOs, PermissionDecision, Visibility};
+use connect_ipc::{IpcRequest, IpcResponse, PairStage, TransferStateDto};
 use connect_theme::{Color, Palette};
 use gpui_kit::assets::IconName as L;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -73,96 +77,92 @@ fn device_icon(os: DeviceOs) -> L {
     }
 }
 
-/// Crisp layered aqua frosted folder hero illustration (pure native shapes, zero bloat).
-fn folder_hero(dark: bool) -> impl IntoElement {
-    let glow = if dark {
-        Color::rgba(0x28D4BE, 0.14)
+use icons::{Art, artwork};
+
+fn backdrop(settings: &UiSettings) -> WindowBackgroundAppearance {
+    if settings.performance_profile == PerformanceProfile::Eco {
+        WindowBackgroundAppearance::Opaque
+    } else if settings.frosted {
+        WindowBackgroundAppearance::Blurred
     } else {
-        Color::rgba(0x4DD5C5, 0.16)
-    };
-    let back = if dark { 0x163E47 } else { 0xCBECEA };
-    let sheet_mid = if dark { 0x1E8F8E } else { 0x38C6B6 };
-    let sheet_front = if dark { 0x3CE0CB } else { 0x62E0D2 };
-    let front = if dark { 0xB8E4E6 } else { 0xF5FCFC };
-    let edge = if dark {
-        Color::rgba(0xA4F8EE, 0.55)
+        WindowBackgroundAppearance::MicaBackdrop
+    }
+}
+
+fn glass(dark: bool) -> Background {
+    let (top, bottom) = if dark {
+        (0x213440, 0x12222f)
     } else {
-        Color::rgba(0x008B8D, 0.22)
+        (0xf3f8fd, 0xe5f1f9)
     };
+    linear_gradient(
+        155.,
+        linear_color_stop(rgb(top), 0.),
+        linear_color_stop(rgb(bottom), 1.),
+    )
+}
+
+fn action_fill() -> Background {
+    linear_gradient(
+        180.,
+        linear_color_stop(rgb(0x00beb1), 0.),
+        linear_color_stop(rgb(0x007977), 1.),
+    )
+}
+
+fn section(p: Palette, icon: L, title: &'static str) -> Div {
     div()
-        .relative()
-        .w(px(148.))
-        .h(px(110.))
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .p(px(12.))
+        .bg(glass(p.dark))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(to_hsla(p.border))
         .child(
             div()
-                .absolute()
-                .bottom(px(2.))
-                .left(px(16.))
-                .w(px(116.))
-                .h(px(18.))
-                .rounded_full()
-                .bg(to_hsla(glow)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(6.))
-                .left(px(12.))
-                .w(px(48.))
-                .h(px(20.))
-                .rounded_t(px(9.))
-                .bg(rgb(back))
-                .border_t_1()
-                .border_l_1()
-                .border_color(to_hsla(edge)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(17.))
-                .left(px(12.))
-                .w(px(124.))
-                .h(px(80.))
-                .rounded(px(16.))
-                .bg(rgb(back))
-                .border_1()
-                .border_color(to_hsla(edge)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(22.))
-                .left(px(24.))
-                .w(px(98.))
-                .h(px(68.))
-                .rounded(px(13.))
-                .bg(rgb(sheet_mid)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(28.))
-                .left(px(30.))
-                .w(px(96.))
-                .h(px(62.))
-                .rounded(px(13.))
-                .bg(rgb(sheet_front)),
-        )
-        .child(
-            div()
-                .absolute()
-                .top(px(35.))
-                .left(px(18.))
-                .w(px(112.))
-                .h(px(62.))
-                .rounded(px(16.))
-                .bg(to_hsla(Color::rgba(front, if dark { 0.34 } else { 0.88 })))
-                .border_1()
-                .border_color(to_hsla(edge)),
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(to_hsla(p.divider))
+                .pb(px(8.))
+                .font_weight(FontWeight::BOLD)
+                .text_size(px(17.))
+                .child(
+                    Icon::new(icon)
+                        .size(px(22.))
+                        .text_color(to_hsla(p.focus_ring)),
+                )
+                .child(title),
         )
 }
 
+fn motion_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        let key = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+        if let Ok(desktop) = key.open_subkey(r"Control Panel\Desktop") {
+            if let Ok(mask) = desktop.get_raw_value("UserPreferencesMask")
+                && mask.bytes.get(4).is_some_and(|b| b & 2 == 0)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 struct EasyConnectView {
+    samples: std::collections::HashMap<String, (u64, std::time::Instant, f64, u64)>,
+    pairing: Option<(String, PairStage)>,
+    pair_busy: bool,
+    rename_input: Option<(Option<String>, Entity<InputState>)>,
+    motion: bool,
+    last_tab: NavTab,
+    slide: f32,
     tab: NavTab,
     ui_settings: UiSettings,
     palette: Palette,
@@ -170,6 +170,13 @@ struct EasyConnectView {
     selected_peer: Option<String>,
     selected_files: SelectedSummary,
     tracker: TransferTracker,
+    downloads: Vec<connect_ipc::LiveReceive>,
+    received_generation: u64,
+    opacity: Entity<SliderState>,
+    highlight: Entity<SliderState>,
+    search: Entity<InputState>,
+    transfer_filter: usize,
+    activity_detail: Option<String>,
     activity_dir: ActivityDirectionFilter,
     activity_time: ActivityTimeFilter,
     activity_status: ActivityStatusFilter,
@@ -181,17 +188,69 @@ struct EasyConnectView {
 }
 
 impl EasyConnectView {
-    fn new(initial_paths: Vec<PathBuf>, share_mode: bool, cx: &mut Context<Self>) -> Self {
+    fn new(
+        initial_paths: Vec<PathBuf>,
+        share_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let ui_settings = UiSettings::load();
         let palette = resolve_palette(ui_settings.app_theme);
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search activity"));
+        cx.observe(&search, |_, _, cx| cx.notify()).detach();
+        let opacity = cx.new(|_| {
+            SliderState::new()
+                .min(50.)
+                .max(100.)
+                .step(1.)
+                .default_value(ui_settings.opacity as f32)
+        });
+        let highlight = cx.new(|_| {
+            SliderState::new()
+                .min(0.)
+                .max(100.)
+                .step(1.)
+                .default_value(ui_settings.highlight as f32)
+        });
+        for (state, is_opacity) in [(&opacity, true), (&highlight, false)] {
+            cx.subscribe(state, move |view, _, event: &SliderEvent, cx| {
+                let value = match event {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.start() as u8,
+                };
+                if is_opacity {
+                    view.ui_settings.opacity = value;
+                } else {
+                    view.ui_settings.highlight = value;
+                }
+                if matches!(event, SliderEvent::Release(_)) {
+                    view.save_settings();
+                }
+                cx.notify();
+            })
+            .detach();
+        }
         let mut view = Self {
+            opacity,
+            highlight,
+            search,
+            transfer_filter: 0,
             tab: NavTab::Send,
+            last_tab: NavTab::Send,
+            slide: 0.,
+            motion: motion_enabled(),
+            pairing: None,
+            pair_busy: false,
+            rename_input: None,
+            samples: Default::default(),
             ui_settings,
             palette,
             snapshot: AgentSnapshot::default(),
             selected_peer: None,
             selected_files: SelectedSummary::from_paths(initial_paths),
             tracker: TransferTracker::default(),
+            downloads: Vec::new(),
+            received_generation: 0,
+            activity_detail: None,
             activity_dir: ActivityDirectionFilter::All,
             activity_time: ActivityTimeFilter::Last7Days,
             activity_status: ActivityStatusFilter::All,
@@ -202,6 +261,7 @@ impl EasyConnectView {
             status_note: None,
         };
         view.refresh_agent(cx);
+        view.monitor(cx);
         view
     }
 
@@ -228,6 +288,17 @@ impl EasyConnectView {
                 v.busy = false;
                 if snap.online {
                     v.starting_agent = false;
+                } else if !v.starting_agent && !v.snapshot.online {
+                    v.start_agent(cx);
+                } else {
+                    v.starting_agent = false;
+                }
+                if snap.online
+                    && !snap.peers.iter().any(|peer| {
+                        peer.trusted && v.selected_peer.as_deref() == Some(&peer.id.to_string())
+                    })
+                {
+                    v.selected_peer = None;
                 }
                 if v.selected_peer.is_none()
                     && let Some(only) = single_eligible_peer(&snap.peers)
@@ -235,9 +306,31 @@ impl EasyConnectView {
                     v.selected_peer = Some(only.id.to_string());
                 } else if v.selected_peer.is_none()
                     && let Some(first) = snap.peers.first()
+                    && first.trusted
                     && snap.peers.len() == 1
                 {
                     v.selected_peer = Some(first.id.to_string());
+                }
+                for job in &snap.local_jobs {
+                    if !v.tracker.contains(&job.transfer_id) {
+                        let peer_name = snap
+                            .peers
+                            .iter()
+                            .find(|p| p.id.as_str() == job.device_id)
+                            .map(|p| p.name.clone())
+                            .unwrap_or_else(|| "Device".into());
+                        v.tracker.apply(ActiveTransferRow {
+                            transfer_id: job.transfer_id.clone(),
+                            operation_id: job.operation_id.clone(),
+                            peer_name,
+                            item_count: job.item_count as usize,
+                            total_bytes: job.total_bytes,
+                            bytes_done: 0,
+                            state: TransferStateDto::Queued,
+                            revision: job.revision,
+                            error: None,
+                        });
+                    }
                 }
                 v.snapshot = snap;
                 cx.notify();
@@ -310,21 +403,29 @@ impl EasyConnectView {
             cx.notify();
             return;
         }
-        let preview = if text.len() > 200_000 {
-            text[..200_000].to_string()
-        } else {
-            text
-        };
+        if text.len() > 200_000 {
+            self.status_note = Some("Clipboard text is too large. Send a file instead.".into());
+            cx.notify();
+            return;
+        }
         self.status_note = Some("Sending clipboard…".into());
         cx.notify();
         let t = cx.background_executor().spawn(async move {
-            let _ = (peer_id, peer_addr, preview);
-            Ok::<_, String>(())
+            ipc_client::request(&IpcRequest::SendClipboard {
+                peer_id,
+                addr: peer_addr,
+                text,
+                sensitive_hint: false,
+            })
         });
         cx.spawn(async move |this, cx| {
-            let _ = t.await;
+            let result = t.await;
             let _ = this.update(cx, |v, cx| {
-                v.status_note = Some("Clipboard ready — open Devices to pair/sync.".into());
+                v.status_note = Some(match result {
+                    Ok(IpcResponse::Ok { .. }) => "Clipboard sent".into(),
+                    Err(message) | Ok(IpcResponse::Error { message }) => message,
+                    _ => "Clipboard could not be delivered".into(),
+                });
                 cx.notify();
             });
         })
@@ -387,15 +488,15 @@ impl EasyConnectView {
                             error: None,
                         });
                         v.selected_files = SelectedSummary::from_paths(Vec::new());
-                        v.status_note = Some("Transfer queued.".into());
+                        v.status_note = None;
+                        v.transfer_filter = 0;
                         v.tab = NavTab::ActiveTransfers;
                         v.refresh_agent(cx);
                     }
-                    Ok(_) => {
-                        v.selected_files = SelectedSummary::from_paths(Vec::new());
-                        v.tab = NavTab::ActiveTransfers;
-                        v.refresh_agent(cx);
+                    Ok(IpcResponse::Error { message }) => {
+                        v.status_note = Some(format!("Could not send: {message}"));
                     }
+                    Ok(_) => v.status_note = Some("Unexpected response from agent".into()),
                     Err(e) => {
                         v.status_note = Some(format!("Could not send: {e}"));
                     }
@@ -410,7 +511,9 @@ impl EasyConnectView {
         if self.starting_agent {
             return;
         }
-        match ipc_client::spawn_agent_listener() {
+        match ipc_client::spawn_agent_listener(
+            self.ui_settings.visibility_mode == VisibilityMode::Hidden,
+        ) {
             Ok(()) => {
                 self.starting_agent = true;
                 self.status_note = None;
@@ -458,61 +561,374 @@ impl EasyConnectView {
         cx.notify();
     }
 
-    fn launch_pair_invite_terminal(&mut self, cx: &mut Context<Self>) {
-        let Ok(exe) = std::env::current_exe() else {
-            return;
-        };
-        let Some(dir) = exe.parent() else {
-            return;
-        };
-        #[cfg(target_os = "windows")]
-        let agent = dir.join("easyconnect-agent.exe");
-        #[cfg(not(target_os = "windows"))]
-        let agent = dir.join("easyconnect-agent");
-        if !agent.is_file() {
-            self.status_note = Some("Agent binary not found next to UI.".into());
+    fn monitor(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
+            loop {
+                let Ok((rows, pairing, online, receiving)) = this.update(cx, |v, _| {
+                    let pairing = v.pairing.as_ref().and_then(|(id, stage)| {
+                        (!matches!(stage, PairStage::Finished { .. })).then(|| id.clone())
+                    });
+                    (v.tracker.active(), pairing, v.snapshot.online, !v.downloads.is_empty())
+                }) else {
+                    break;
+                };
+                let active = receiving || !rows.is_empty();
+                let check_offers = !active || tick.is_multiple_of(5);
+                tick = tick.wrapping_add(1);
+                let delay = if active {
+                    175
+                } else if pairing.is_some() {
+                    350
+                } else {
+                    600
+                };
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay))
+                    .await;
+                if !online {
+                    if tick.is_multiple_of(5) {
+                        let _ = this.update(cx, |v, cx| {
+                            if !v.busy && !v.starting_agent {
+                                v.refresh_agent(cx)
+                            }
+                        });
+                    }
+                    continue;
+                }
+                let check_external = tick.is_multiple_of(if active { 12 } else { 4 });
+                let (jobs, pair, offers, external, downloads) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut jobs = Vec::new();
+                        for row in rows {
+                            if model::is_terminal(&row.state) {
+                                continue;
+                            }
+                            if let Ok(IpcResponse::LocalSendState { state, sent, link_bps }) =
+                                ipc_client::snapshot_read(&IpcRequest::LocalSendStatus {
+                                    operation_id: row.operation_id.clone(),
+                                })
+                            {
+                                jobs.push((row, state, sent, link_bps));
+                            }
+                        }
+                        let pair = pairing.and_then(|session| {
+                            ipc_client::snapshot_read(&IpcRequest::PairStatus { session }).ok()
+                        });
+                        let offers = check_offers.then(|| {
+                            ipc_client::snapshot_read(&IpcRequest::ListPendingOffers {
+                                request_id: ipc_client::req_id("watch"),
+                            })
+                        });
+                        let external = check_external.then(||ipc_client::snapshot_read(&IpcRequest::ListLocalSends));
+                        let downloads = ipc_client::snapshot_read(&IpcRequest::ListReceives);
+                        (jobs, pair, offers, external, downloads)
+                    })
+                    .await;
+                if this
+                    .update(cx, |v, cx| {
+                        if let Ok(IpcResponse::Receives { rows, generation }) = downloads {
+                            if generation != v.received_generation && !v.busy {
+                                v.received_generation = generation;
+                                v.refresh_agent(cx);
+                            }
+                            if rows != v.downloads {
+                                v.downloads = rows;
+                                cx.notify();
+                            }
+                        }
+                        if !v.busy && (matches!(&external,Some(Ok(IpcResponse::LocalSends { jobs })) if jobs.iter().any(|job|!v.tracker.contains(&job.transfer_id))) ||
+                            matches!(external,Some(Err(_)))) {
+                            v.refresh_agent(cx);
+                        }
+                        if let Some(Ok(IpcResponse::PendingOffers { offers, .. })) = offers
+                            && offers != v.snapshot.pending_offers
+                        {
+                            v.snapshot.pending_offers = offers;
+                            cx.notify();
+                        }
+                        if let Some(IpcResponse::PairState { session, stage }) = pair
+                            && v.pairing.as_ref().is_some_and(|(id, current)| {
+                                *id == session
+                                    && !matches!(current, PairStage::Finished { .. })
+                                    && !(matches!(current, PairStage::Confirmed)
+                                        && matches!(stage, PairStage::Verify { .. }))
+                            })
+                        {
+                            if matches!(stage, PairStage::Finished { .. }) {
+                                v.refresh_agent(cx);
+                            }
+                            v.pairing = Some((session, stage));
+                            cx.notify();
+                        }
+                        for (mut row, state, sent, link_bps) in jobs {
+                            if !v.tracker.contains(&row.transfer_id) {
+                                continue;
+                            }
+                            let previous = row.bytes_done;
+                            row.bytes_done = sent.max(previous);
+                            row.state = match state.as_str() {
+                                "queued" => TransferStateDto::Queued,
+                                "transferring" if sent == 0 => TransferStateDto::AwaitingApproval,
+                                "transferring" => TransferStateDto::Transferring,
+                                "completed" => {
+                                    row.bytes_done = row.total_bytes;
+                                    TransferStateDto::Completed
+                                }
+                                "cancelled" => TransferStateDto::Cancelled,
+                                _ => TransferStateDto::Failed,
+                            };
+                            let id = row.transfer_id.clone();
+                            let terminal = model::is_terminal(&row.state);
+                            if !v.tracker.apply(row.clone()) {
+                                continue;
+                            }
+                            if row.bytes_done != previous {
+                                let now = std::time::Instant::now();
+                                let elapsed = v
+                                    .samples
+                                    .get(&id)
+                                    .map(|(_, time, _, _)| now.duration_since(*time).as_secs_f64())
+                                    .unwrap_or_default();
+                                let speed = if elapsed > 0.0 {
+                                    (row.bytes_done - previous) as f64 / elapsed / 1e6
+                                } else {
+                                    0.0
+                                };
+                                let speed = match v.samples.get(&id) {
+                                    Some((_, _, prior, _)) if *prior > 0. && !terminal => {
+                                        let alpha = 1. - (-elapsed / 0.65).exp();
+                                        prior + alpha * (speed - prior)
+                                    }
+                                    _ => speed,
+                                };
+                                v.samples.insert(id.clone(), (previous, now, speed, link_bps));
+                            }
+                            if terminal {
+                                v.status_note = Some(match row.state {
+                                    TransferStateDto::Completed => {
+                                        format!("Sent to {}", row.peer_name)
+                                    }
+                                    TransferStateDto::Cancelled => "Transfer cancelled".into(),
+                                    _ => "Transfer failed. Check Activity for details.".into(),
+                                });
+                                v.refresh_agent(cx);
+                                cx.spawn(async move |this, cx| {
+                                    cx.background_executor()
+                                        .timer(std::time::Duration::from_millis(1300))
+                                        .await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        v.tracker.remove(&id);
+                                        v.samples.remove(&id);
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn pair_action(&mut self, request: IpcRequest, cx: &mut Context<Self>) {
+        self.tab = NavTab::Devices;
+        if !self.snapshot.online {
+            self.status_note = Some("Start EasyConnect to pair a device.".into());
             cx.notify();
             return;
         }
-        #[cfg(target_os = "windows")]
-        {
-            let _ = std::process::Command::new("cmd.exe")
-                .args([
-                    "/c",
-                    "start",
-                    "EasyConnect Pairing",
-                    "cmd.exe",
-                    "/k",
-                    &format!("\"{}\" pair-invite --bind 0.0.0.0:44550", agent.display()),
-                ])
-                .spawn();
+        if self.pair_busy {
+            return;
         }
-        self.status_note = Some("Opened local pairing invite session (120s).".into());
+        self.pair_busy = true;
+        self.status_note = None;
+        let task = cx
+            .background_executor()
+            .spawn(async move { ipc_client::request(&request) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.pair_busy = false;
+                match result {
+                    Ok(IpcResponse::PairState { session, stage }) => {
+                        v.pairing = Some((session, stage))
+                    }
+                    Ok(IpcResponse::Error { message }) | Err(message) => {
+                        v.status_note = Some(message)
+                    }
+                    _ => v.status_note = Some("Unexpected response from agent".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn rename(
+        &mut self,
+        id: Option<String>,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        self.rename_input = Some((id, input));
+        cx.notify();
+    }
+
+    fn change_device(&mut self, req: IpcRequest, message: &'static str, cx: &mut Context<Self>) {
+        let task = cx
+            .background_executor()
+            .spawn(async move { ipc_client::request(&req) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.status_note = Some(match result {
+                    Ok(IpcResponse::Ok { .. }) => {
+                        v.rename_input = None;
+                        v.refresh_agent(cx);
+                        message.into()
+                    }
+                    Ok(IpcResponse::Error { message }) | Err(message) => message,
+                    _ => "Change could not be saved".into(),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_pair(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette;
+        let mut panel = section(p, L::Link, "Pair device");
+        if let Some((session, stage)) = &self.pairing {
+            let id = session.clone();
+            let cancel = self.pill_btn(
+                ("cancel-pair", 0),
+                "Cancel",
+                false,
+                cx.listener(move |v, _, _, cx| {
+                    v.pair_action(
+                        IpcRequest::DecidePair {
+                            session: id.clone(),
+                            accept: false,
+                        },
+                        cx,
+                    )
+                }),
+            );
+            let number = |value: String| {
+                div()
+                    .text_color(to_hsla(p.focus_ring))
+                    .text_size(px(28.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(value)
+            };
+            match stage {
+                PairStage::Waiting {
+                    code,
+                    expires,
+                    port,
+                } => {
+                    return panel
+                        .child("Enter this code on your phone in Devices.")
+                        .child(number(format!("{}   {}", &code[..4], &code[4..])))
+                        .child(format!(
+                            "Expires in {}s  ·  Manual port {}",
+                            (expires - now_unix()).max(0),
+                            port
+                        ))
+                        .child(div().flex().child(cancel));
+                }
+                PairStage::Verify { name, comparison } => {
+                    let id = session.clone();
+                    return panel
+                        .child(format!("Does this number match on {name}?"))
+                        .child(number(comparison.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .child(self.pill_btn(
+                                    ("confirm-pair", 0),
+                                    "Codes match",
+                                    true,
+                                    cx.listener(move |v, _, _, cx| {
+                                        v.pair_action(
+                                            IpcRequest::DecidePair {
+                                                session: id.clone(),
+                                                accept: true,
+                                            },
+                                            cx,
+                                        )
+                                    }),
+                                ))
+                                .child(cancel),
+                        );
+                }
+                PairStage::Confirmed => {
+                    return panel.child("Waiting for confirmation on your phone…");
+                }
+                PairStage::Finished { message } => panel = panel.child(message.clone()),
+            }
+        } else {
+            panel = panel.child("Connect another device on the same Wi-Fi network.");
+        }
+        panel.child(div().flex().child(self.pill_btn(
+            ("new-code", 0),
+            "Create pairing code",
+            true,
+            cx.listener(|v, _, _, cx| v.pair_action(IpcRequest::StartPairing, cx)),
+        )))
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let active_count = self.tracker.count();
+        let active_count = self.tracker.count() + self.snapshot.pending_offers.len() + self.downloads.len();
         let logo_el: AnyElement = match app_logo_image() {
-            Some(im) => img(im).size(px(30.)).rounded(px(8.)).into_any_element(),
+            Some(im) => img(im).size(px(46.)).rounded(px(8.)).into_any_element(),
             None => Icon::new(L::Send)
                 .size(px(20.))
                 .text_color(to_hsla(p.accent))
                 .into_any_element(),
         };
 
-        let mut nav = div().flex().flex_col().gap(px(4.)).child(
+        let mut nav = div().flex().flex_col().gap(px(7.)).child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .px(px(8.))
+                .gap(px(5.))
+                .px(px(1.))
                 .pb(px(18.))
-                .child(logo_el)
+                .child(div().child(logo_el).with_animation(
+                    "logo-reveal",
+                    Animation::new(std::time::Duration::from_millis(if self.motion {
+                        520
+                    } else {
+                        1
+                    })),
+                    {
+                        let motion = self.motion;
+                        move |d, t| {
+                            let remaining = if motion { (1. - t).powi(3) } else { 0. };
+                            d.relative()
+                                .left(px(-14. * remaining))
+                                .opacity(1. - remaining)
+                        }
+                    },
+                ))
                 .child(
                     div()
-                        .text_size(px(16.))
+                        .text_size(px(18.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(to_hsla(p.text))
                         .child("EasyConnect"),
@@ -531,61 +947,69 @@ impl EasyConnectView {
             } else {
                 None
             };
-            nav = nav.child(
-                div()
-                    .id(("nav", t as usize))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(12.))
-                    .py(px(9.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .text_size(px(13.))
-                    .text_color(to_hsla(if active {
-                        if p.dark { p.text } else { p.accent }
-                    } else {
-                        p.text_secondary
-                    }))
-                    .when(active, |d| {
-                        d.bg(to_hsla(p.selection))
-                            .border_1()
-                            .border_color(to_hsla(p.selection_border))
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .hover(|s| s.bg(to_hsla(p.hover)))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        v.tab = t;
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(Icon::new(tab_icon(t)).size(px(16.)).text_color(to_hsla(
-                                if active {
-                                    p.focus_ring
-                                } else {
-                                    p.text_secondary
-                                },
-                            )))
-                            .child(label),
-                    )
-                    .when_some(badge, |d, n| {
-                        d.child(
-                            div()
-                                .px(px(6.))
-                                .py(px(1.))
-                                .rounded_full()
-                                .bg(to_hsla(p.accent))
-                                .text_size(px(10.))
+            nav =
+                nav.child(
+                    div()
+                        .id(("nav", t as usize))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .px(px(12.))
+                        .h(px(39.))
+                        .rounded(px(12.))
+                        .cursor_pointer()
+                        .text_size(px(15.))
+                        .text_color(to_hsla(if active {
+                            if p.dark { p.text } else { p.accent }
+                        } else {
+                            p.text
+                        }))
+                        .when(active, |d| {
+                            d.bg(to_hsla(p.selection))
+                                .border_1()
+                                .border_color(to_hsla(p.selection_border))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_hsla(p.accent_text))
-                                .child(n.to_string()),
+                        })
+                        .hover(|s| s.bg(to_hsla(p.hover)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.tab = t;
+                            if !v.busy {
+                                v.refresh_agent(cx);
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(if badge.is_some() { 8. } else { 14. }))
+                                .child(Icon::new(tab_icon(t)).size(px(21.)).text_color(to_hsla(
+                                    if active { p.focus_ring } else { p.text },
+                                )))
+                                .child(label),
                         )
-                    }),
-            );
+                        .when_some(badge, |d, n| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .ml(px(4.))
+                                    .h(px(18.))
+                                    .min_w(px(18.))
+                                    .px(px(4.))
+                                    .border_1()
+                                    .border_color(to_hsla(p.selection_border))
+                                    .rounded_full()
+                                    .bg(to_hsla(p.accent))
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(p.accent_text))
+                                    .child(if n > 99 { "99+".into() } else { n.to_string() }),
+                            )
+                        }),
+                );
         }
 
         let dot_color = if self.snapshot.online {
@@ -602,7 +1026,7 @@ impl EasyConnectView {
         };
 
         div()
-            .w(px(204.))
+            .w(px(211.))
             .h_full()
             .flex()
             .flex_col()
@@ -610,7 +1034,8 @@ impl EasyConnectView {
             .bg(to_hsla(p.sidebar_bg))
             .border_r_1()
             .border_color(to_hsla(p.divider))
-            .px(px(14.))
+            .pl(px(12.))
+            .pr(px(7.))
             .py(px(18.))
             .child(nav)
             .child(
@@ -635,7 +1060,7 @@ impl EasyConnectView {
                             .child(
                                 div()
                                     .text_size(px(12.))
-                                    .text_color(to_hsla(p.text_secondary))
+                                    .text_color(to_hsla(p.text))
                                     .child(status_label),
                             ),
                     )
@@ -650,7 +1075,7 @@ impl EasyConnectView {
                             .child(
                                 Icon::new(L::RefreshCw)
                                     .size(px(13.))
-                                    .text_color(to_hsla(p.text_secondary)),
+                                    .text_color(to_hsla(p.text)),
                             ),
                     ),
             )
@@ -673,7 +1098,7 @@ impl EasyConnectView {
                 .p(px(14.))
                 .mb(px(12.))
                 .rounded(px(16.))
-                .bg(to_hsla(p.card_bg))
+                .bg(glass(p.dark))
                 .border_1()
                 .border_color(to_hsla(p.accent))
                 .child(
@@ -707,17 +1132,27 @@ impl EasyConnectView {
                             ("btn-decline", 0),
                             "Decline",
                             false,
-                            cx.listener(move |v, _, _, cx| {
+                            cx.listener(move |_, _, _, cx| {
                                 let id = oid_decline.clone();
-                                let t = cx.background_executor().spawn(async move {
-                                    ipc_client::decide_offer(id, false)
-                                });
+                                let t = cx
+                                    .background_executor()
+                                    .spawn(async move { ipc_client::decide_offer(id, false) });
                                 cx.spawn(async move |this, cx| {
-                                    let _ = t.await;
-                                    let _ = this.update(cx, |v, cx| v.refresh_agent(cx));
+                                    let result = t.await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        v.status_note = Some(match result {
+                                            Ok(IpcResponse::OfferDecided { .. }) => {
+                                                "Declined incoming transfer.".into()
+                                            }
+                                            Ok(IpcResponse::Error { message }) | Err(message) => {
+                                                message
+                                            }
+                                            _ => "Could not update request".into(),
+                                        });
+                                        v.refresh_agent(cx);
+                                    });
                                 })
                                 .detach();
-                                v.status_note = Some("Declined incoming transfer.".into());
                                 cx.notify();
                             }),
                         ))
@@ -725,17 +1160,27 @@ impl EasyConnectView {
                             ("btn-accept", 0),
                             "Accept",
                             true,
-                            cx.listener(move |v, _, _, cx| {
+                            cx.listener(move |_, _, _, cx| {
                                 let id = oid_accept.clone();
-                                let t = cx.background_executor().spawn(async move {
-                                    ipc_client::decide_offer(id, true)
-                                });
+                                let t = cx
+                                    .background_executor()
+                                    .spawn(async move { ipc_client::decide_offer(id, true) });
                                 cx.spawn(async move |this, cx| {
-                                    let _ = t.await;
-                                    let _ = this.update(cx, |v, cx| v.refresh_agent(cx));
+                                    let result = t.await;
+                                    let _ = this.update(cx, |v, cx| {
+                                        v.status_note = Some(match result {
+                                            Ok(IpcResponse::OfferDecided { .. }) => {
+                                                "Accepted incoming transfer.".into()
+                                            }
+                                            Ok(IpcResponse::Error { message }) | Err(message) => {
+                                                message
+                                            }
+                                            _ => "Could not update request".into(),
+                                        });
+                                        v.refresh_agent(cx);
+                                    });
                                 })
                                 .detach();
-                                v.status_note = Some("Accepted incoming transfer.".into());
                                 cx.notify();
                             }),
                         )),
@@ -746,7 +1191,14 @@ impl EasyConnectView {
 
     fn render_send(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let mut root = div().flex().flex_col().gap(px(14.)).flex_1();
+        let mut root = div()
+            .id("send-body")
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .flex_1();
 
         if !self.snapshot.online {
             root = root.child(
@@ -757,7 +1209,8 @@ impl EasyConnectView {
                     .px(px(18.))
                     .py(px(12.))
                     .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
+                    .bg(glass(p.dark))
+                    .shadow_sm()
                     .border_1()
                     .border_color(to_hsla(p.border))
                     .child(
@@ -772,7 +1225,7 @@ impl EasyConnectView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.))
+                                    .text_size(px(14.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(p.text))
                                     .child("Start EasyConnect to discover and receive files."),
@@ -795,16 +1248,18 @@ impl EasyConnectView {
         let hero_card = div()
             .id("drop-zone")
             .flex_1()
-            .p(px(18.))
+            .px(px(20.))
+            .pb(px(16.))
             .rounded(px(18.))
-            .bg(to_hsla(p.card_bg))
+            .bg(glass(p.dark))
+            .shadow_sm()
             .border_1()
             .border_color(to_hsla(p.border))
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(14.))
+            .gap(px(0.))
             .on_drop(cx.listener(|v, paths: &ExternalPaths, _, cx| {
                 let dropped: Vec<PathBuf> = paths.paths().to_vec();
                 if !dropped.is_empty() {
@@ -815,29 +1270,34 @@ impl EasyConnectView {
                     cx.notify();
                 }
             }))
-            .child(folder_hero(p.dark))
+            .child(
+                img(artwork(Art::Folder, p.dark))
+                    .w_full()
+                    .h(px(170.))
+                    .object_fit(ObjectFit::Contain),
+            )
             .child(
                 div()
                     .w_full()
-                    .py(px(18.))
+                    .py(px(10.))
+                    .mb(px(14.))
                     .px(px(16.))
                     .rounded(px(14.))
                     .border_1()
                     .border_dashed()
                     .border_color(to_hsla(p.border))
-                    .bg(to_hsla(p.tile_bg))
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap(px(4.))
                     .child(
-                        Icon::new(L::ArrowDownLeft)
-                            .size(px(20.))
+                        Icon::new(L::Download)
+                            .size(px(30.))
                             .text_color(to_hsla(p.focus_ring)),
                     )
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(px(21.))
                             .font_weight(FontWeight::BOLD)
                             .text_color(to_hsla(p.text))
                             .child("Drop files here"),
@@ -857,13 +1317,13 @@ impl EasyConnectView {
                     .child(
                         div()
                             .id("btn-pick-files")
-                            .px(px(24.))
+                            .px(px(32.))
                             .py(px(9.))
                             .rounded_full()
-                            .bg(to_hsla(p.accent))
+                            .bg(action_fill())
                             .border_t_1()
                             .border_color(to_hsla(Color::rgba(0x7CEEE0, 0.45)))
-                            .text_size(px(13.))
+                            .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(p.accent_text))
                             .cursor_pointer()
@@ -882,14 +1342,14 @@ impl EasyConnectView {
                             .border_1()
                             .border_color(to_hsla(p.border))
                             .bg(to_hsla(p.tile_bg))
-                            .text_size(px(13.))
+                            .text_size(px(14.))
                             .text_color(to_hsla(p.text))
                             .cursor_pointer()
                             .hover(|s| s.bg(to_hsla(p.tile_hover)))
                             .on_click(cx.listener(|v, _, _, cx| v.pick_files(true, cx)))
                             .child(
                                 Icon::new(L::Folder)
-                                    .size(px(14.))
+                                    .size(px(19.))
                                     .text_color(to_hsla(p.focus_ring)),
                             )
                             .child("Choose folder"),
@@ -906,14 +1366,14 @@ impl EasyConnectView {
                             .border_1()
                             .border_color(to_hsla(p.border))
                             .bg(to_hsla(p.tile_bg))
-                            .text_size(px(13.))
+                            .text_size(px(14.))
                             .text_color(to_hsla(p.text))
                             .cursor_pointer()
                             .hover(|s| s.bg(to_hsla(p.tile_hover)))
                             .on_click(cx.listener(|v, _, _, cx| v.paste_clipboard(cx)))
                             .child(
-                                Icon::new(L::Copy)
-                                    .size(px(14.))
+                                Icon::new(L::Clipboard)
+                                    .size(px(19.))
                                     .text_color(to_hsla(p.focus_ring)),
                             )
                             .child("Clipboard"),
@@ -921,10 +1381,14 @@ impl EasyConnectView {
             );
 
         let mut send_to = div()
-            .w(px(272.))
-            .p(px(18.))
+            .w(relative(0.366))
+            .id("send-peers")
+            .overflow_y_scroll()
+            .px(px(9.))
+            .py(px(14.))
             .rounded(px(18.))
-            .bg(to_hsla(p.card_bg))
+            .bg(glass(p.dark))
+            .shadow_sm()
             .border_1()
             .border_color(to_hsla(p.border))
             .flex()
@@ -932,7 +1396,8 @@ impl EasyConnectView {
             .gap(px(12.))
             .child(
                 div()
-                    .text_size(px(16.))
+                    .pl(px(8.))
+                    .text_size(px(21.))
                     .font_weight(FontWeight::BOLD)
                     .text_color(to_hsla(p.text))
                     .child("Send to"),
@@ -957,7 +1422,7 @@ impl EasyConnectView {
                     )
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(px(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(p.text))
                             .child("No paired devices"),
@@ -993,7 +1458,9 @@ impl EasyConnectView {
                         .flex()
                         .items_center()
                         .justify_between()
-                        .p(px(12.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .flex_shrink_0()
                         .rounded(px(14.))
                         .bg(to_hsla(if selected { p.selection } else { p.tile_bg }))
                         .border_1()
@@ -1020,11 +1487,18 @@ impl EasyConnectView {
                                 .flex()
                                 .items_center()
                                 .gap(px(10.))
-                                .child(
-                                    Icon::new(device_icon(peer.os))
-                                        .size(px(22.))
-                                        .text_color(to_hsla(p.accent)),
-                                )
+                                .child(match peer.os {
+                                    DeviceOs::Android | DeviceOs::Ios => {
+                                        img(artwork(Art::Phone, p.dark))
+                                            .w(px(51.))
+                                            .h(px(70.))
+                                            .into_any_element()
+                                    }
+                                    _ => Icon::new(device_icon(peer.os))
+                                        .size(px(34.))
+                                        .text_color(to_hsla(p.focus_ring))
+                                        .into_any_element(),
+                                })
                                 .child(
                                     div()
                                         .flex()
@@ -1032,9 +1506,10 @@ impl EasyConnectView {
                                         .gap(px(1.))
                                         .child(
                                             div()
-                                                .text_size(px(13.))
+                                                .text_size(px(17.))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(to_hsla(p.text))
+                                                .truncate()
                                                 .child(if is_fav {
                                                     format!("★ {}", peer.name)
                                                 } else {
@@ -1043,7 +1518,7 @@ impl EasyConnectView {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(px(13.))
                                                 .text_color(to_hsla(p.text_secondary))
                                                 .child(format!(
                                                     "{} · {state_text}",
@@ -1061,55 +1536,64 @@ impl EasyConnectView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(
-                                        Icon::new(L::Check)
-                                            .size(px(12.))
-                                            .text_color(to_hsla(if p.dark {
-                                                Color::solid(0x061317)
-                                            } else {
-                                                Color::solid(0xFFFFFF)
-                                            })),
-                                    ),
+                                    .child(Icon::new(L::Check).size(px(12.)).text_color(to_hsla(
+                                        if p.dark {
+                                            Color::solid(0x061317)
+                                        } else {
+                                            Color::solid(0xFFFFFF)
+                                        },
+                                    ))),
                             )
                         }),
                 );
             }
         }
 
-        send_to = send_to.child(
-            div()
-                .id("link-pair-another")
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(4.))
-                .pt(px(2.))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(p.accent))
-                .on_click(cx.listener(|v, _, _, cx| {
-                    v.tab = NavTab::Devices;
-                    cx.notify();
-                }))
-                .child(Icon::new(L::Plus).size(px(13.)).text_color(to_hsla(p.accent)))
-                .child("Pair another device"),
-        );
+        if !p.dark && !self.snapshot.peers.is_empty() {
+            send_to = send_to.child(
+                div()
+                    .id("link-pair-another")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .pt(px(2.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(p.accent))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.pair_action(IpcRequest::StartPairing, cx);
+                    }))
+                    .child(
+                        Icon::new(L::Link)
+                            .size(px(13.))
+                            .text_color(to_hsla(p.accent)),
+                    )
+                    .child("Pair another device"),
+            );
+        }
 
         root = root.child(
             div()
                 .flex()
-                .flex_1()
+                .h(px(351.))
+                .flex_shrink_0()
                 .gap(px(14.))
                 .child(hero_card)
                 .child(send_to),
         );
 
-        if !self.selected_files.is_empty() {
+        if !p.dark || !self.selected_files.is_empty() {
             let mut table = div()
+                .id("files-list")
+                .flex_1()
+                .min_h(px(55.))
+                .overflow_y_scroll()
                 .w_full()
                 .rounded(px(14.))
-                .bg(to_hsla(p.card_bg))
+                .bg(glass(p.dark))
+                .shadow_sm()
                 .border_1()
                 .border_color(to_hsla(p.border))
                 .px(px(16.))
@@ -1132,7 +1616,7 @@ impl EasyConnectView {
                         .child(div().flex().gap(px(48.)).child("Size").child("Type")),
                 );
 
-            for path in self.selected_files.paths.iter().take(4) {
+            for (idx, path) in self.selected_files.paths.iter().enumerate() {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -1154,26 +1638,35 @@ impl EasyConnectView {
                         .justify_between()
                         .text_size(px(12.))
                         .text_color(to_hsla(p.text))
-                        .child(name)
+                        .child(div().flex_1().min_w(px(0.)).truncate().child(name))
                         .child(
                             div()
                                 .flex()
                                 .gap(px(48.))
                                 .text_color(to_hsla(p.text_secondary))
                                 .child(size_s)
-                                .child(type_s),
+                                .child(type_s)
+                                .child(
+                                    div()
+                                        .id(("remove-file", idx))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            let mut paths = v.selected_files.paths.clone();
+                                            if idx < paths.len() {
+                                                paths.remove(idx);
+                                                v.selected_files =
+                                                    SelectedSummary::from_paths(paths);
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(Icon::new(L::X).size(px(15.))),
+                                ),
                         ),
                 );
             }
-            if self.selected_files.paths.len() > 4 {
-                table = table.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(to_hsla(p.text_secondary))
-                        .child(format!("+{} more", self.selected_files.paths.len() - 4)),
-                );
-            }
             root = root.child(table);
+        } else {
+            root = root.child(div().flex_1());
         }
 
         // Bottom send bar matching Image 3.
@@ -1210,7 +1703,8 @@ impl EasyConnectView {
                 .px(px(16.))
                 .py(px(10.))
                 .rounded(px(14.))
-                .bg(to_hsla(p.card_bg))
+                .bg(glass(p.dark))
+                .shadow_sm()
                 .border_1()
                 .border_color(to_hsla(p.border))
                 .child(
@@ -1225,7 +1719,7 @@ impl EasyConnectView {
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(px(14.))
                                 .text_color(to_hsla(p.text_secondary))
                                 .child(selection_text),
                         )
@@ -1254,7 +1748,7 @@ impl EasyConnectView {
                         .py(px(8.))
                         .rounded_full()
                         .bg(to_hsla(if can_send { p.accent } else { p.tile_hover }))
-                        .text_size(px(13.))
+                        .text_size(px(14.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(to_hsla(if can_send {
                             p.accent_text
@@ -1265,13 +1759,15 @@ impl EasyConnectView {
                             d.cursor_pointer()
                                 .on_click(cx.listener(|v, _, _, cx| v.trigger_send(cx)))
                         })
-                        .child(Icon::new(L::Send).size(px(14.)).text_color(to_hsla(
-                            if can_send {
-                                p.accent_text
-                            } else {
-                                p.text_tertiary
-                            },
-                        )))
+                        .child(
+                            Icon::new(L::Send)
+                                .size(px(19.))
+                                .text_color(to_hsla(if can_send {
+                                    p.accent_text
+                                } else {
+                                    p.text_tertiary
+                                })),
+                        )
                         .child(send_label),
                 ),
         );
@@ -1328,133 +1824,278 @@ impl EasyConnectView {
             ));
         }
 
-        let mut list = div().flex().flex_col().gap(px(8.));
+        let query = self.search.read(cx).value().to_lowercase();
+        let mut list = div()
+            .id("activity-list")
+            .flex_1()
+            .min_h(px(100.))
+            .overflow_y_scroll()
+            .rounded(px(14.))
+            .bg(glass(p.dark))
+            .border_1()
+            .border_color(to_hsla(p.border));
+        let mut last_day = None;
+        let today = Local::now().date_naive();
         if filtered.is_empty() {
             list = list.child(
                 div()
                     .p(px(18.))
                     .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
+                    .bg(glass(p.dark))
                     .border_1()
                     .border_color(to_hsla(p.border))
                     .text_size(px(13.))
                     .text_color(to_hsla(p.text_secondary))
-                    .child("No transfers in this window. History is kept locally for 7 days."),
+                    .child("No matching transfers"),
             );
         } else {
-            for item in &filtered {
+            for (idx, item) in filtered.iter().enumerate() {
                 let is_send = item.direction.eq_ignore_ascii_case("send");
-                let status_color = match item.status.as_str() {
-                    "ok" => p.success,
-                    "failed" => p.danger,
-                    _ => p.text_secondary,
+                let peer = self
+                    .snapshot
+                    .peers
+                    .iter()
+                    .find(|peer| peer.id.to_string() == item.peer_id)
+                    .map(|peer| peer.name.clone())
+                    .unwrap_or_else(|| "Unknown device".into());
+                let status = if item.status == "ok" {
+                    "Completed"
+                } else {
+                    item.status.as_str()
                 };
+                let direction = if is_send { "Sent to" } else { "Received from" };
+                let size = format_bytes(item.total_bytes);
+                if !format!("{peer} {status} {direction} {size} {}", item.transfer_id)
+                    .to_lowercase()
+                    .contains(&query)
+                {
+                    continue;
+                }
+                let Some(time) = DateTime::from_timestamp(item.completed_at_unix, 0)
+                    .map(|t| t.with_timezone(&Local))
+                else {
+                    continue;
+                };
+                let day = time.date_naive();
+                if last_day != Some(day) {
+                    let label = match (today - day).num_days() {
+                        0 => "Today".to_owned(),
+                        1 => "Yesterday".to_owned(),
+                        _ => time.format("%d %b").to_string(),
+                    };
+                    list = list.child(
+                        div()
+                            .bg(to_hsla(p.tile_bg))
+                            .px(px(18.))
+                            .py(px(8.))
+                            .font_weight(FontWeight::BOLD)
+                            .child(label),
+                    );
+                    last_day = Some(day);
+                }
+                let color = to_hsla(if item.status == "ok" {
+                    p.success
+                } else {
+                    p.danger
+                });
+                let key = item.transfer_id.clone();
+                let expanded = self.activity_detail.as_ref() == Some(&key);
+                let details_peer = peer.clone();
                 list = list.child(
                     div()
+                        .id(("history-detail", idx))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.activity_detail = (!expanded).then(|| key.clone());
+                            cx.notify();
+                        }))
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .p(px(14.))
-                        .rounded(px(14.))
-                        .bg(to_hsla(p.card_bg))
-                        .border_1()
-                        .border_color(to_hsla(p.border))
+                        .px(px(18.))
+                        .py(px(14.))
+                        .gap(px(12.))
+                        .border_b_1()
+                        .border_color(to_hsla(p.divider))
+                        .child(
+                            Icon::new(L::File)
+                                .size(px(24.))
+                                .text_color(to_hsla(p.focus_ring)),
+                        )
+                        .child(div().w(relative(0.18)).flex().flex_col().child(if item.item_count == 1 {
+                            "1 item".to_string()
+                        } else {
+                            format!("{} items", item.item_count)
+                        }).child(div().text_size(px(12.)).text_color(to_hsla(p.focus_ring))
+                            .child(if expanded { "Hide details" } else { "File details" })))
                         .child(
                             div()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .child(
-                                    Icon::new(if is_send {
-                                        L::ArrowUpRight
-                                    } else {
-                                        L::ArrowDownLeft
-                                    })
-                                    .size(px(16.))
-                                    .text_color(to_hsla(p.accent)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(to_hsla(p.text))
-                                                .child(format!(
-                                                    "{} · {} item(s) · {}",
-                                                    if is_send { "Sent" } else { "Received" },
-                                                    item.item_count,
-                                                    format_bytes(item.total_bytes)
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(to_hsla(p.text_secondary))
-                                                .child(
-                                                    item.error
-                                                        .clone()
-                                                        .unwrap_or_else(|| item.peer_id.clone()),
-                                                ),
-                                        ),
-                                ),
+                                .flex_1()
+                                .min_w(px(0.))
+                                .child(direction)
+                                .child(div().text_size(px(12.)).truncate().child(peer)),
+                        )
+                        .child(div().w(relative(0.18)).flex().flex_col().gap(px(3.)).child(size)
+                            .when(item.status == "ok", |d| d.child(
+                                div().text_size(px(12.)).text_color(to_hsla(p.text_secondary))
+                                    .child(item.bytes_per_sec.map(|r| format!("Avg {:.1} MB/s", r as f64 / 1e6))
+                                        .unwrap_or_else(|| "Speed unavailable".to_string()))
+                            )))
+                        .child(
+                            div()
+                                .w(relative(0.14))
+                                .child(time.format("%I:%M %p").to_string()),
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(status_color))
-                                .child(if item.status == "ok" {
-                                    "Completed".to_string()
-                                } else {
-                                    item.status.clone()
+                                .w(px(125.))
+                                .flex()
+                                .flex_col()
+                                .items_start()
+                                .child(
+                                    div()
+                                        .rounded_full()
+                                        .px(px(10.))
+                                        .py(px(3.))
+                                        .border_1()
+                                        .border_color(color)
+                                        .text_color(color)
+                                        .child(status.to_owned()),
+                                )
+                                .when_some(item.error.clone(), |d, error| {
+                                    d.child(div().text_size(px(11.)).child(error))
                                 }),
                         ),
                 );
+                if expanded {
+                    let rate = item.bytes_per_sec.map(|n| format!("{:.1} MB/s", n as f64 / 1e6))
+                        .unwrap_or_else(|| "Unavailable".into());
+                    list = list.child(div().flex().flex_col().gap(px(5.)).px(px(54.)).py(px(12.))
+                        .bg(to_hsla(p.tile_bg)).text_size(px(13.))
+                        .child(format!("{direction} {details_peer}  ·  {}", time.format("%d %b %Y, %I:%M:%S %p")))
+                        .child(format!("{} bytes  ·  Average speed  {rate}", item.total_bytes))
+                        .when(item.item_count > 1, |d| d.child("Speed covers all items in this transfer.")));
+                }
+            }
+            if last_day.is_none() {
+                list = list.child(div().p(px(20.)).child("No matching transfers"));
             }
         }
-
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .flex_1()
+            .min_h(px(0.))
+            .gap(px(14.))
+            .text_size(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.search)
+                                .prefix(Icon::new(L::Search))
+                                .cleanable(true),
+                        ),
+                    )
+                    .child(dir_pills),
+            )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(div().flex().gap(px(6.)).child(dir_pills).child(status_pills))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .child(time_pills)
-                            .child(self.pill_btn(
-                                ("open-recv", 0),
-                                "Open folder",
-                                false,
-                                cx.listener(|v, _, _, cx| v.open_receive_folder(cx)),
-                            )),
-                    ),
+                    .gap(px(12.))
+                    .child(status_pills)
+                    .child(time_pills)
+                    .child(self.pill_btn(
+                        ("open-recv", 0),
+                        "Open folder",
+                        false,
+                        cx.listener(|v, _, _, cx| v.open_receive_folder(cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .px(px(18.))
+                    .text_size(px(13.))
+                    .child(div().w(px(24.)))
+                    .child(div().w(relative(0.18)).child("Items"))
+                    .child(div().flex_1().child("Direction"))
+                    .child(div().w(relative(0.18)).child("Size / Speed"))
+                    .child(div().w(relative(0.14)).child("Time"))
+                    .child(div().w(px(125.)).child("Status")),
             )
             .child(list)
+            .child(
+                div()
+                    .flex()
+                    .justify_center()
+                    .text_color(to_hsla(p.text_secondary))
+                    .child("History is kept for 7 days."),
+            )
     }
 
     fn render_active_transfers(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let rows = self.tracker.active();
-        let mut col = div().flex().flex_col().gap(px(10.));
-        if rows.is_empty() {
+        let mut filters = div().flex().gap(px(12.));
+        for (i, label) in ["All", "Sending", "Receiving"].into_iter().enumerate() {
+            filters = filters.child(self.pill_btn(
+                ("active-filter", i),
+                label,
+                self.transfer_filter == i,
+                cx.listener(move |v, _, _, cx| {
+                    v.transfer_filter = i;
+                    cx.notify();
+                }),
+            ));
+        }
+        let mut rows = self.tracker.active();
+
+        // The local tracker owns outgoing jobs. Incoming offers come from the agent.
+        if self.transfer_filter == 2 {
+            rows.clear();
+        }
+
+        let mut col = div().flex().flex_col().gap(px(14.)).child(filters);
+        if self.transfer_filter != 1 {
+            for rx in &self.downloads {
+                let fraction = (rx.received as f64 / rx.total.max(1) as f64).min(1.) as f32;
+                let rate = rx.bytes_per_sec.filter(|r| *r > 0).map(|r| {
+                    let seconds = rx.total.saturating_sub(rx.received).div_ceil(r);
+                    if seconds == 0 { format!("{:.1} MB/s  ·  Verifying", r as f64 / 1e6) }
+                    else { format!("{:.1} MB/s  ·  About {seconds} s left", r as f64 / 1e6) }
+                }).unwrap_or_else(|| "Starting…".into());
+                col = col.child(
+                    div().flex().flex_col().gap(px(9.)).p(px(14.)).rounded(px(16.))
+                        .bg(glass(p.dark)).border_1().border_color(to_hsla(p.accent))
+                        .child(div().flex().items_center().gap(px(10.))
+                            .child(Icon::new(L::Download).size(px(22.)).text_color(to_hsla(p.accent)))
+                            .child(div().flex_1().min_w(px(0.)).truncate().font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Receiving from {} · {} item(s)", rx.peer, rx.items)))
+                            .child(div().text_size(px(14.)).font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(p.focus_ring)).child(rate)))
+                        .child(div().text_size(px(12.)).text_color(to_hsla(p.text_secondary))
+                            .child(format!("{} of {}  ·  {:.0}%", format_bytes(rx.received), format_bytes(rx.total), fraction * 100.)))
+                        .child(div().w_full().h(px(6.)).rounded_full().bg(to_hsla(p.tile_bg))
+                            .child(div().h_full().w(relative(fraction)).rounded_full().bg(action_fill())))
+                );
+            }
+            for offer in &self.snapshot.pending_offers {
+                col = col.child(
+                    section(p, L::Download, "Awaiting approval").child(offer.peer_name.clone()),
+                );
+            }
+        }
+        if rows.is_empty() && (self.transfer_filter == 1 || (self.snapshot.pending_offers.is_empty() && self.downloads.is_empty()))
+        {
             col = col.child(
                 div()
                     .p(px(18.))
                     .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
+                    .bg(glass(p.dark))
                     .border_1()
                     .border_color(to_hsla(p.border))
                     .text_size(px(13.))
@@ -1466,6 +2107,27 @@ impl EasyConnectView {
                 let frac = progress_fraction(row.bytes_done, row.total_bytes, &row.state);
                 let can_cancel = !crate::model::is_terminal(&row.state);
                 let cancel_id = row.transfer_id.clone();
+                let sample = self.samples.get(&cancel_id);
+                let start = sample
+                    .map(|s| {
+                        progress_fraction(s.0, row.total_bytes, &TransferStateDto::Transferring)
+                    })
+                    .unwrap_or(0.);
+                let speed = sample.map(|s| s.2).unwrap_or_default();
+                let motion = self.motion;
+                let end = row.bytes_done;
+                let label = if speed > 0. && can_cancel && end == row.total_bytes {
+                    format!("{speed:.1} MB/s  ·  Verifying")
+                } else if speed > 0. && can_cancel && end < row.total_bytes {
+                    format!(
+                        "{:.1} MB/s{}  ·  About {:.0} s left",
+                        speed,
+                        sample.filter(|s| s.3 > 0).map(|s| format!("  ·  {:.0} Mbps link", s.3 as f64 / 1e6)).unwrap_or_default(),
+                        (row.total_bytes.saturating_sub(end) as f64 / 1e6 / speed).ceil()
+                    )
+                } else {
+                    state_label(&row.state).to_owned()
+                };
                 col = col.child(
                     div()
                         .flex()
@@ -1473,7 +2135,7 @@ impl EasyConnectView {
                         .gap(px(8.))
                         .p(px(14.))
                         .rounded(px(16.))
-                        .bg(to_hsla(p.card_bg))
+                        .bg(glass(p.dark))
                         .border_1()
                         .border_color(to_hsla(p.accent))
                         .child(
@@ -1501,9 +2163,10 @@ impl EasyConnectView {
                                                 .text_size(px(11.))
                                                 .text_color(to_hsla(p.text_secondary))
                                                 .child(format!(
-                                                    "{} / {}",
+                                                    "{} of {}   ·   {:.0}%",
                                                     format_bytes(row.bytes_done),
-                                                    format_bytes(row.total_bytes)
+                                                    format_bytes(row.total_bytes),
+                                                    frac * 100.
                                                 )),
                                         ),
                                 )
@@ -1517,7 +2180,7 @@ impl EasyConnectView {
                                                 .text_size(px(12.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(to_hsla(p.accent))
-                                                .child(state_label(&row.state)),
+                                                .child(label),
                                         )
                                         .when(can_cancel, |d| {
                                             d.child(self.pill_btn(
@@ -1526,19 +2189,36 @@ impl EasyConnectView {
                                                 false,
                                                 cx.listener(move |v, _, _, cx| {
                                                     let id = cancel_id.clone();
-                                                    let t = cx.background_executor().spawn(
-                                                        async move {
-                                                            ipc_client::cancel_transfer(id)
-                                                        },
-                                                    );
+                                                    let tx = id.clone();
+                                                    let t =
+                                                        cx.background_executor().spawn(
+                                                            async move {
+                                                                ipc_client::cancel_transfer(tx)
+                                                            },
+                                                        );
                                                     cx.spawn(async move |this, cx| {
-                                                        let _ = t.await;
+                                                        let result = t.await;
                                                         let _ = this.update(cx, |v, cx| {
-                                                            v.refresh_agent(cx)
+                                                            v.status_note = Some(match result {
+                                                                Ok(IpcResponse::Ok { message }) => {
+                                                                    v.tracker.remove(&id);
+                                                                    v.samples.remove(&id);
+                                                                    message
+                                                                }
+                                                                Ok(IpcResponse::Error {
+                                                                    message,
+                                                                })
+                                                                | Err(message) => message,
+                                                                _ => {
+                                                                    "Could not cancel this transfer"
+                                                                        .into()
+                                                                }
+                                                            });
+                                                            v.refresh_agent(cx);
                                                         });
                                                     })
                                                     .detach();
-                                                    v.status_note = Some("Cancel requested.".into());
+                                                    v.status_note = Some("Cancelling…".into());
                                                     cx.notify();
                                                 }),
                                             ))
@@ -1556,7 +2236,23 @@ impl EasyConnectView {
                                         .h_full()
                                         .w(relative(frac))
                                         .rounded_full()
-                                        .bg(to_hsla(p.accent)),
+                                        .bg(action_fill())
+                                        .with_animation(
+                                            (
+                                                "send-progress",
+                                                (end as usize).wrapping_mul(37).wrapping_add(idx),
+                                            ),
+                                            Animation::new(std::time::Duration::from_millis(
+                                                if motion { 170 } else { 1 },
+                                            )),
+                                            move |d, t| {
+                                                d.w(relative(if motion {
+                                                    start + (frac - start) * (1. - (1. - t).powi(2))
+                                                } else {
+                                                    frac
+                                                }))
+                                            },
+                                        ),
                                 ),
                         ),
                 );
@@ -1597,101 +2293,155 @@ impl EasyConnectView {
             ));
         }
 
-        let mut col = div().flex().flex_col().gap(px(12.)).child(
-            div()
-                .p(px(16.))
-                .rounded(px(16.))
-                .bg(to_hsla(p.card_bg))
-                .border_1()
-                .border_color(to_hsla(p.border))
-                .flex()
-                .flex_col()
-                .gap(px(10.))
+        let mut devices = section(p, L::Wifi, "Receiving visibility").child(vis_row);
+        if let Some((id, input)) = &self.rename_input {
+            let peer = id.clone();
+            let editor = input.clone();
+            devices = devices
+                .child(if peer.is_some() {
+                    "Local nickname"
+                } else {
+                    "This PC’s name"
+                })
+                .child(Input::new(input))
                 .child(
                     div()
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    Icon::new(L::Wifi)
-                                        .size(px(15.))
-                                        .text_color(to_hsla(p.accent)),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(to_hsla(p.text))
-                                        .child("Visibility"),
-                                ),
-                        )
+                        .gap(px(8.))
                         .child(self.pill_btn(
-                            ("btn-pair-invite", 0),
-                            "New pairing invite",
+                            ("save-name", 0),
+                            "Save",
                             true,
-                            cx.listener(|v, _, _, cx| v.launch_pair_invite_terminal(cx)),
+                            cx.listener(move |v, _, _, cx| {
+                                let name = editor.read(cx).value().to_string();
+                                v.change_device(
+                                    IpcRequest::RenameDevice {
+                                        device_id: peer.clone(),
+                                        name,
+                                    },
+                                    "Name saved",
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(self.pill_btn(
+                            ("cancel-name", 0),
+                            "Cancel",
+                            false,
+                            cx.listener(|v, _, _, cx| {
+                                v.rename_input = None;
+                                cx.notify();
+                            }),
                         )),
-                )
-                .child(vis_row),
-        );
-
-        if self.snapshot.peers.is_empty() {
-            col = col.child(
+                );
+        } else {
+            devices = devices.child(
                 div()
-                    .p(px(18.))
-                    .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
-                    .border_1()
-                    .border_color(to_hsla(p.border))
                     .flex()
+                    .gap(px(10.))
                     .items_center()
-                    .gap(px(12.))
-                    .child(
-                        Icon::new(L::QrCode)
-                            .size(px(28.))
-                            .text_color(to_hsla(p.accent)),
-                    )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(p.text))
-                                    .child("No paired devices yet"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(to_hsla(p.text_secondary))
-                                    .child("Pair over local Wi-Fi or hotspot using QR or 6-digit code."),
-                            ),
-                    ),
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .child(format!("This PC · {}", self.snapshot.device_name)),
+                    )
+                    .child(self.pill_btn(
+                        ("rename-pc", 0),
+                        "Rename",
+                        false,
+                        cx.listener(|v, _, window, cx| {
+                            v.rename(None, v.snapshot.device_name.clone(), window, cx);
+                        }),
+                    )),
             );
         }
-
+        let mut details = None;
+        if self.snapshot.peers.is_empty() {
+            devices = devices.child("No paired devices yet");
+        }
         for (idx, peer) in self.snapshot.peers.iter().enumerate() {
             let id_fav = peer.id.to_string();
             let is_fav = self.ui_settings.favorite_peers.contains(&id_fav);
+            let id_rename = peer.id.to_string();
+            let name = peer.name.clone();
+            let permission = self.snapshot.receive.get(&id_rename).copied();
             let id_allow = peer.id.to_string();
             let id_prompt = peer.id.to_string();
+            let clip_id = peer.id.to_string();
+            let clip_allowed = self.snapshot.easyclip.contains(&clip_id);
             let id_revoke = peer.id.to_string();
-            col = col.child(
+            let state = if !peer.trusted {
+                "Revoked"
+            } else if peer.online {
+                "Connected"
+            } else if peer.last_addr.is_some() {
+                "Ready"
+            } else {
+                "Paired"
+            };
+            let id = peer.id.to_string();
+            let selected = self.selected_peer.as_ref() == Some(&id);
+            let illustration = || match peer.os {
+                DeviceOs::Android | DeviceOs::Ios => img(artwork(Art::Phone, p.dark))
+                    .w(px(47.))
+                    .h(px(66.))
+                    .into_any_element(),
+                _ => Icon::new(device_icon(peer.os))
+                    .size(px(32.))
+                    .text_color(to_hsla(p.focus_ring))
+                    .into_any_element(),
+            };
+            devices = devices.child(
+                div()
+                    .id(("device-choice", idx))
+                    .flex()
+                    .gap(px(14.))
+                    .items_center()
+                    .p(px(9.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(to_hsla(if selected {
+                        p.selection_border
+                    } else {
+                        p.border
+                    }))
+                    .when(selected, |d| d.bg(to_hsla(p.selection)))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.selected_peer = Some(id.clone());
+                        cx.notify();
+                    }))
+                    .child(illustration())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(peer.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .child(format!("{} · {state}", os_label(peer.os))),
+                            ),
+                    ),
+            );
+            if !selected {
+                continue;
+            }
+            details = Some(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(18.))
                     .p(px(14.))
                     .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
+                    .bg(glass(p.dark))
                     .border_1()
                     .border_color(to_hsla(p.border))
                     .child(
@@ -1699,11 +2449,7 @@ impl EasyConnectView {
                             .flex()
                             .items_center()
                             .gap(px(12.))
-                            .child(
-                                Icon::new(device_icon(peer.os))
-                                    .size(px(20.))
-                                    .text_color(to_hsla(p.accent)),
-                            )
+                            .child(illustration())
                             .child(
                                 div()
                                     .flex()
@@ -1720,14 +2466,15 @@ impl EasyConnectView {
                                         div()
                                             .text_size(px(11.))
                                             .text_color(to_hsla(p.text_secondary))
-                                            .child(format!("{} · {}", os_label(peer.os), peer.id)),
+                                            .child(format!("{} · {}", os_label(peer.os), state)),
                                     ),
                             ),
                     )
                     .child(
                         div()
                             .flex()
-                            .gap(px(6.))
+                            .flex_col()
+                            .gap(px(14.))
                             .child(self.pill_btn(
                                 ("fav", idx),
                                 if is_fav { "★ Pinned" } else { "Pin" },
@@ -1748,39 +2495,71 @@ impl EasyConnectView {
                                 }),
                             ))
                             .child(self.pill_btn(
+                                ("rename", idx),
+                                "Rename device",
+                                false,
+                                cx.listener(move |v, _, w, cx| {
+                                    v.rename(Some(id_rename.clone()), name.clone(), w, cx)
+                                }),
+                            ))
+                            .child(self.pill_btn(
                                 ("allow", idx),
                                 "Auto-accept",
-                                false,
+                                permission == Some(PermissionDecision::Allow),
                                 cx.listener(move |v, _, _, cx| {
-                                    let id = id_allow.clone();
-                                    let t = cx.background_executor().spawn(async move {
-                                        ipc_client::set_receive_permission(id, true)
-                                    });
-                                    cx.spawn(async move |this, cx| {
-                                        let _ = t.await;
-                                        let _ = this.update(cx, |v, cx| v.refresh_agent(cx));
-                                    })
-                                    .detach();
-                                    v.status_note = Some("Auto-accept enabled.".into());
-                                    cx.notify();
+                                    v.change_device(
+                                        IpcRequest::SetPermission {
+                                            device_id: id_allow.clone(),
+                                            capability: Capability::TransferReceive,
+                                            decision: PermissionDecision::Allow,
+                                        },
+                                        "Auto-accept enabled for this device",
+                                        cx,
+                                    )
                                 }),
                             ))
                             .child(self.pill_btn(
                                 ("prompt", idx),
-                                "Ask",
-                                false,
+                                "Ask before receiving",
+                                permission == Some(PermissionDecision::Prompt),
                                 cx.listener(move |v, _, _, cx| {
-                                    let id = id_prompt.clone();
-                                    let t = cx.background_executor().spawn(async move {
-                                        ipc_client::set_receive_permission(id, false)
-                                    });
-                                    cx.spawn(async move |this, cx| {
-                                        let _ = t.await;
-                                        let _ = this.update(cx, |v, cx| v.refresh_agent(cx));
-                                    })
-                                    .detach();
-                                    v.status_note = Some("Set to ask before receiving.".into());
-                                    cx.notify();
+                                    v.change_device(
+                                        IpcRequest::SetPermission {
+                                            device_id: id_prompt.clone(),
+                                            capability: Capability::TransferReceive,
+                                            decision: PermissionDecision::Prompt,
+                                        },
+                                        "Incoming files from this device now require approval",
+                                        cx,
+                                    )
+                                }),
+                            ))
+                            .child(self.pill_btn(
+                                ("easyclip", idx),
+                                if clip_allowed {
+                                    "EasyClip receiving · On"
+                                } else {
+                                    "Allow text in EasyClip"
+                                },
+                                clip_allowed,
+                                cx.listener(move |v, _, _, cx| {
+                                    v.change_device(
+                                        IpcRequest::SetPermission {
+                                            device_id: clip_id.clone(),
+                                            capability: Capability::ClipboardReceive,
+                                            decision: if clip_allowed {
+                                                PermissionDecision::Deny
+                                            } else {
+                                                PermissionDecision::Allow
+                                            },
+                                        },
+                                        if clip_allowed {
+                                            "EasyClip receiving disabled"
+                                        } else {
+                                            "EasyClip receiving enabled for this device"
+                                        },
+                                        cx,
+                                    )
                                 }),
                             ))
                             .child(
@@ -1796,9 +2575,9 @@ impl EasyConnectView {
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |v, _, _, cx| {
                                         let id = id_revoke.clone();
-                                        let t = cx.background_executor().spawn(async move {
-                                            ipc_client::revoke_peer(id)
-                                        });
+                                        let t = cx
+                                            .background_executor()
+                                            .spawn(async move { ipc_client::revoke_peer(id) });
                                         cx.spawn(async move |this, cx| {
                                             let _ = t.await;
                                             let _ = this.update(cx, |v, cx| v.refresh_agent(cx));
@@ -1807,12 +2586,31 @@ impl EasyConnectView {
                                         v.status_note = Some("Peer forgotten.".into());
                                         cx.notify();
                                     }))
-                                    .child("Forget"),
+                                    .child("Forget device"),
                             ),
                     ),
             );
         }
-        col
+        let pair = self.render_pair(cx);
+        let right = details.unwrap_or_else(|| {
+            section(p, L::Laptop, "Device permissions")
+                .child("Select a paired device to manage receiving permissions.")
+        });
+        div()
+            .flex()
+            .items_start()
+            .gap(px(14.))
+            .text_size(px(14.))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(devices)
+                    .child(pair),
+            )
+            .child(div().flex_1().child(right))
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1835,8 +2633,9 @@ impl EasyConnectView {
                 ("perf", idx),
                 pp.label(),
                 self.ui_settings.performance_profile == pp,
-                cx.listener(move |v, _, _, cx| {
+                cx.listener(move |v, _, window, cx| {
                     v.ui_settings.performance_profile = pp;
+                    window.set_background_appearance(backdrop(&v.ui_settings));
                     v.save_settings();
                     cx.notify();
                 }),
@@ -1857,171 +2656,177 @@ impl EasyConnectView {
             ));
         }
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
+        let slider = |name: &'static str, state: &Entity<SliderState>, percent: u8| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(div().w(px(80.)).child(name))
+                .child(
+                    div().flex_1().child(
+                        Slider::new(state)
+                            .bg(to_hsla(p.focus_ring))
+                            .text_color(white())
+                            .accessibility_label(name),
+                    ),
+                )
+                .child(div().w(px(44.)).child(format!("{percent}%")))
+        };
+        let appearance = section(p, L::Palette, "Appearance")
             .child(
                 div()
-                    .p(px(16.))
-                    .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
-                    .border_1()
-                    .border_color(to_hsla(p.border))
                     .flex()
-                    .items_center()
                     .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(
-                                Icon::new(L::Palette)
-                                    .size(px(16.))
-                                    .text_color(to_hsla(p.accent)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(p.text))
-                                    .child("Theme"),
-                            ),
-                    )
+                    .items_center()
+                    .child("Theme")
                     .child(theme_row),
             )
             .child(
                 div()
-                    .p(px(16.))
-                    .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
-                    .border_1()
-                    .border_color(to_hsla(p.border))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        Icon::new(L::Gauge)
-                                            .size(px(15.))
-                                            .text_color(to_hsla(p.accent)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(14.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_hsla(p.text))
-                                            .child("Performance & Startup"),
-                                    ),
-                            )
-                            .child(self.pill_btn(
-                                ("copy-diag", 0),
-                                "Copy diagnostics",
-                                false,
-                                cx.listener(|v, _, _, cx| v.copy_diagnostics(cx)),
-                            )),
-                    )
-                    .child(perf_row)
-                    .child(startup_row)
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.))
-                            .pt(px(2.))
-                            .child(self.pill_btn(
-                                ("explorer-verb", 0),
-                                if self.explorer_enabled {
-                                    "Explorer menu: On"
-                                } else {
-                                    "Explorer menu: Off"
-                                },
-                                self.explorer_enabled,
-                                cx.listener(|v, _, _, cx| {
-                                    let res = if v.explorer_enabled {
-                                        explorer::unregister_current_user()
-                                    } else {
-                                        explorer::register_current_user()
-                                    };
-                                    match res {
-                                        Ok(()) => {
-                                            v.explorer_enabled = explorer::is_registered();
-                                            v.status_note = Some(if v.explorer_enabled {
-                                                "Added 'Send with EasyConnect' to Explorer.".into()
-                                            } else {
-                                                "Removed Explorer menu entry.".into()
-                                            });
-                                        }
-                                        Err(e) => v.status_note = Some(e),
-                                    }
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(self.pill_btn(
-                                ("sound", 0),
-                                if self.ui_settings.completion_sound {
-                                    "Completion sound: On"
-                                } else {
-                                    "Completion sound: Off"
-                                },
-                                self.ui_settings.completion_sound,
-                                cx.listener(|v, _, _, cx| {
-                                    v.ui_settings.completion_sound =
-                                        !v.ui_settings.completion_sound;
-                                    v.save_settings();
-                                    cx.notify();
-                                }),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(16.))
-                    .bg(to_hsla(p.card_bg))
-                    .border_1()
-                    .border_color(to_hsla(p.border))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .child("Glass style")
+                    .child(
+                        if self.ui_settings.performance_profile == PerformanceProfile::Eco {
+                            div().child("Solid").into_any_element()
+                        } else {
+                            self.pill_btn(
+                                ("glass", 0),
+                                if self.ui_settings.frosted {
+                                    "Frosted"
+                                } else {
+                                    "Adaptive"
+                                },
+                                false,
+                                cx.listener(|v, _, win, cx| {
+                                    v.ui_settings.frosted = !v.ui_settings.frosted;
+                                    win.set_background_appearance(backdrop(&v.ui_settings));
+                                    v.save_settings();
+                                    cx.notify();
+                                }),
+                            )
+                            .into_any_element()
+                        },
+                    ),
+            )
+            .child(slider(
+                "Highlights",
+                &self.highlight,
+                self.ui_settings.highlight,
+            ))
+            .child(slider("Opacity", &self.opacity, self.ui_settings.opacity));
+        let left = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(appearance)
+            .child(
+                section(p, L::Zap, "Performance")
+                    .child("Transfer mode")
+                    .child(perf_row),
+            )
+            .child(
+                section(p, L::Folder, "Storage")
+                    .child("Default receiving destination")
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_size(px(14.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(p.text))
-                                    .child("Default receive folder"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(to_hsla(p.text_secondary))
-                                    .child(format!(
-                                        "{} (collisions always ask: Replace / Rename / Cancel)",
-                                        self.ui_settings.receive_dir
-                                    )),
-                            ),
+                            .truncate()
+                            .text_size(px(12.))
+                            .child(self.ui_settings.receive_dir.clone()),
                     )
-                    .child(self.pill_btn(
+                    .child(div().flex().child(self.pill_btn(
                         ("recv-dir", 0),
                         "Change folder",
                         false,
                         cx.listener(|v, _, _, cx| v.pick_receive_dir(cx)),
-                    )),
+                    ))),
+            );
+        let right = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(section(p, L::Power, "Startup behavior").child(startup_row))
+            .child(
+                section(p, L::Laptop, "Receiving visibility").child(div().flex().child(
+                    self.pill_btn(
+                        ("visibility", 0),
+                        self.ui_settings.visibility_mode.label(),
+                        false,
+                        cx.listener(|v, _, _, cx| {
+                            v.tab = NavTab::Devices;
+                            cx.notify();
+                        }),
+                    ),
+                )),
             )
+            .child(
+                section(p, L::Bell, "Notifications").child(div().flex().child(self.pill_btn(
+                    ("sound", 0),
+                    if self.ui_settings.completion_sound {
+                        "Completion sound: On"
+                    } else {
+                        "Completion sound: Off"
+                    },
+                    self.ui_settings.completion_sound,
+                    cx.listener(|v, _, _, cx| {
+                        v.ui_settings.completion_sound = !v.ui_settings.completion_sound;
+                        v.save_settings();
+                        cx.notify();
+                    }),
+                ))),
+            )
+            .child(
+                section(p, L::Puzzle, "Integration").child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(self.pill_btn(
+                            ("explorer-verb", 0),
+                            if self.explorer_enabled {
+                                "Explorer menu: On"
+                            } else {
+                                "Explorer menu: Off"
+                            },
+                            self.explorer_enabled,
+                            cx.listener(|v, _, _, cx| {
+                                let res = if v.explorer_enabled {
+                                    explorer::unregister_current_user()
+                                } else {
+                                    explorer::register_current_user()
+                                };
+                                match res {
+                                    Ok(()) => {
+                                        v.explorer_enabled = explorer::is_registered();
+                                        v.status_note = Some(if v.explorer_enabled {
+                                            "Added 'Send with EasyConnect' to Explorer.".into()
+                                        } else {
+                                            "Removed Explorer menu entry.".into()
+                                        });
+                                    }
+                                    Err(e) => v.status_note = Some(e),
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.pill_btn(
+                            ("copy-diag", 0),
+                            "Copy diagnostics",
+                            false,
+                            cx.listener(|v, _, _, cx| v.copy_diagnostics(cx)),
+                        )),
+                ),
+            );
+        div()
+            .flex()
+            .items_start()
+            .gap(px(14.))
+            .text_size(px(14.))
+            .child(left)
+            .child(right)
     }
 
     fn pill_btn(
@@ -2039,7 +2844,7 @@ impl EasyConnectView {
             .rounded_full()
             .border_1()
             .border_color(to_hsla(if active { p.accent } else { p.border }))
-            .bg(to_hsla(if active { p.accent } else { p.tile_bg }))
+            .bg(if active { action_fill() } else { glass(p.dark) })
             .text_size(px(12.))
             .font_weight(if active {
                 FontWeight::SEMIBOLD
@@ -2056,6 +2861,15 @@ impl EasyConnectView {
 impl Render for EasyConnectView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        if self.tab != self.last_tab {
+            self.slide = if (self.tab as usize) > self.last_tab as usize {
+                1.
+            } else {
+                -1.
+            };
+            self.last_tab = self.tab;
+        }
+        let slide = if self.motion { self.slide } else { 0. };
         let title = match self.tab {
             NavTab::Send if self.share_mode => "Share with EasyConnect",
             NavTab::Send => "Send files",
@@ -2076,11 +2890,19 @@ impl Render for EasyConnectView {
             .size_full()
             .flex()
             .flex_col()
-            .bg(to_hsla(p.window_bg))
+            .bg(to_hsla(Color::rgba(
+                p.window_bg.rgb,
+                if self.ui_settings.performance_profile == PerformanceProfile::Eco {
+                    1.
+                } else {
+                    self.ui_settings.opacity as f32 / 100.
+                },
+            )))
             .text_color(to_hsla(p.text))
             .child(TitleBar::new())
             .child(
                 div()
+                    .min_h(px(0.))
                     .flex_1()
                     .w_full()
                     .flex()
@@ -2088,13 +2910,24 @@ impl Render for EasyConnectView {
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(0.))
+                            .min_h(px(0.))
                             .h_full()
                             .flex()
                             .flex_col()
-                            .px(px(28.))
-                            .pt(px(14.))
+                            .px(px(14.))
+                            .pt(px(11.))
                             .pb(px(18.))
-                            .bg(to_hsla(p.content_bg))
+                            .relative()
+                            .child(
+                                img(artwork(Art::Wave, p.dark))
+                                    .opacity(self.ui_settings.highlight as f32 / 100.)
+                                    .absolute()
+                                    .left(relative(0.22))
+                                    .top(px(-20.))
+                                    .w(relative(0.59))
+                                    .h(px(94.)),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -2103,44 +2936,77 @@ impl Render for EasyConnectView {
                                     .pb(px(16.))
                                     .child(
                                         div()
-                                            .text_size(px(28.))
+                                            .pl(px(12.))
+                                            .text_size(px(35.))
+                                            .line_height(px(44.))
                                             .font_weight(FontWeight::BOLD)
                                             .text_color(to_hsla(p.text))
                                             .child(title),
                                     )
-                                    .when(self.tab == NavTab::Send, |d| {
-                                        d.child(
-                                            div()
-                                                .id("btn-pair-top")
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .px(px(16.))
-                                                .py(px(8.))
-                                                .rounded_full()
-                                                .bg(to_hsla(p.card_bg))
-                                                .border_1()
-                                                .border_color(to_hsla(p.border))
-                                                .text_size(px(13.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(to_hsla(p.text))
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(to_hsla(p.tile_hover)))
-                                                .on_click(cx.listener(|v, _, _, cx| {
-                                                    v.tab = NavTab::Devices;
-                                                    cx.notify();
-                                                }))
-                                                .child(
-                                                    Icon::new(L::QrCode)
-                                                        .size(px(16.))
-                                                        .text_color(to_hsla(p.focus_ring)),
-                                                )
-                                                .child("Pair device"),
-                                        )
-                                    }),
+                                    .when(
+                                        matches!(self.tab, NavTab::Send | NavTab::Devices),
+                                        |d| {
+                                            d.child(
+                                                div()
+                                                    .id("btn-pair-top")
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .px(px(16.))
+                                                    .py(px(8.))
+                                                    .rounded(px(12.))
+                                                    .bg(glass(p.dark))
+                                                    .border_1()
+                                                    .border_color(to_hsla(p.border))
+                                                    .text_size(px(15.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(to_hsla(p.text))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(to_hsla(p.tile_hover)))
+                                                    .on_click(cx.listener(|v, _, _, cx| {
+                                                        v.pair_action(IpcRequest::StartPairing, cx);
+                                                    }))
+                                                    .child(
+                                                        Icon::new(L::QrCode)
+                                                            .size(px(22.))
+                                                            .text_color(to_hsla(p.focus_ring)),
+                                                    )
+                                                    .child("Pair device"),
+                                            )
+                                        },
+                                    ),
                             )
                             .when_some(self.render_pending_offers(cx), |d, el| d.child(el))
-                            .child(div().flex_1().flex().flex_col().child(body))
+                            .child(
+                                div()
+                                    .id(("tab-body", self.tab as usize))
+                                    .flex_1()
+                                    .min_h(px(0.))
+                                    .when(
+                                        !matches!(self.tab, NavTab::Activity | NavTab::Send),
+                                        |d| d.overflow_y_scroll(),
+                                    )
+                                    .flex()
+                                    .flex_col()
+                                    .child(body)
+                                    .with_animation(
+                                        ("tab-slide", self.tab as usize),
+                                        Animation::new(std::time::Duration::from_millis(
+                                            if self.motion { 310 } else { 1 },
+                                        )),
+                                        move |d, t| {
+                                            let remaining =
+                                                (1. + 7. * t) * (-7. * t).exp() * (1. - t);
+                                            d.relative().left(px(slide * 34. * remaining)).opacity(
+                                                if slide == 0. {
+                                                    1.
+                                                } else {
+                                                    1. - 0.42 * remaining
+                                                },
+                                            )
+                                        },
+                                    ),
+                            )
                             .when_some(self.status_note.clone(), |d, note| {
                                 d.child(
                                     div()
@@ -2151,6 +3017,21 @@ impl Render for EasyConnectView {
                                 )
                             }),
                     ),
+            )
+            .with_animation(
+                "app-entry",
+                Animation::new(std::time::Duration::from_millis(if self.motion {
+                    390
+                } else {
+                    1
+                })),
+                {
+                    let motion = self.motion;
+                    move |d, t| {
+                        let rest = if motion { (1. - t).powi(4) } else { 0. };
+                        d.opacity(1. - rest * 0.72).relative().top(px(16. * rest))
+                    }
+                },
             )
     }
 }
@@ -2173,9 +3054,9 @@ fn main() {
             gpui_kit::init(cx);
             sync_component_theme(initial_palette, cx);
             let size_pair = if share_mode {
-                (px(720.), px(520.))
+                (px(930.), px(610.))
             } else {
-                (px(1020.), px(640.))
+                (px(1040.), px(650.))
             };
             let bounds = Bounds::centered(None, size(size_pair.0, size_pair.1), cx);
             let paths = initial_paths.clone();
@@ -2186,12 +3067,12 @@ fn main() {
                     appears_transparent: true,
                     ..Default::default()
                 }),
-                window_min_size: Some(size(px(720.), px(500.))),
-                window_background: WindowBackgroundAppearance::Opaque,
+                window_min_size: Some(size(px(920.), px(555.))),
+                window_background: backdrop(&initial_settings),
                 ..Default::default()
             };
             let _ = cx.open_window(opts, move |_window, cx| {
-                cx.new(|cx| EasyConnectView::new(paths, share_mode, cx))
+                cx.new(|cx| EasyConnectView::new(paths, share_mode, _window, cx))
             });
         });
 }
