@@ -1,4 +1,4 @@
-#define Version "0.7.1"
+#define Version "0.7.2"
 [Setup]
 AppId=EasySystem.EasyConnect
 AppName=EasyConnect

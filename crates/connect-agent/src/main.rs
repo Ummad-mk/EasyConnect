@@ -663,7 +663,29 @@ async fn main() -> Result<()> {
                                     consent::DEFAULT_OFFER_EXPIRY_SECS
                                 );
                                 #[cfg(windows)]
-                                notifications::show("Incoming files", &format!("{peer_name} wants to send {} item(s). Open EasyConnect to review.", offer.items.len()));
+                                {
+                                    let offer_id_cb = offer.transfer_id.clone();
+                                    let consent_cb = consent_c.clone();
+                                    notifications::show_incoming_offer(
+                                        &offer.transfer_id,
+                                        &peer_name,
+                                        offer.items.len(),
+                                        offer.total_bytes,
+                                        move |accepted| {
+                                            let decision = if accepted {
+                                                connect_ipc::ConsentDecision::Accept
+                                            } else {
+                                                connect_ipc::ConsentDecision::Reject
+                                            };
+                                            let _ = consent_cb.decide_offer(
+                                                &offer_id_cb,
+                                                decision,
+                                                None,
+                                                now_unix(),
+                                            );
+                                        },
+                                    );
+                                }
                                 let approved = tokio::task::block_in_place(|| {
                                     consent_c.wait_decision(
                                         &offer.transfer_id,
@@ -673,6 +695,8 @@ async fn main() -> Result<()> {
                                         ),
                                     )
                                 });
+                                #[cfg(windows)]
+                                notifications::remove(&format!("offer-{}", offer.transfer_id));
                                 if !approved {
                                     println!(
                                         "Transfer {} from {peer_id} declined or expired; no files written.",
@@ -707,7 +731,12 @@ async fn main() -> Result<()> {
                                         });
                                     }
                                     #[cfg(windows)]
-                                    notifications::show("Files received", &format!("{count} item(s) from {peer_name}"));
+                                    notifications::show_received(
+                                        &peer_name,
+                                        *count,
+                                        *bytes,
+                                        inbox_c.clone(),
+                                    );
                                     RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 }
                                 Ok(IncomingPayload::Clipboard(item)) => {
@@ -715,6 +744,8 @@ async fn main() -> Result<()> {
                                         && q.push(item.clone(), now_unix())
                                     {
                                         tracing::debug!("Queued an EasyClip item");
+                                        #[cfg(windows)]
+                                        notifications::show_clipboard(&peer_name, &item.text);
                                     }
                                 }
                                 Err(e) => {
