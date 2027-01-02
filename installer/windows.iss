@@ -1,8 +1,9 @@
-#define Version "0.1.0"
+#define Version "0.7.0"
 [Setup]
 AppId=EasySystem.EasyConnect
 AppName=EasyConnect
 AppVersion={#Version}
+VersionInfoVersion={#Version}.0
 AppPublisher=EasySystem
 AppSupportURL=https://github.com/Ummad-mk/EasyConnect/issues
 DefaultDirName={localappdata}\Programs\EasyConnect

@@ -6,7 +6,7 @@
 
 Send files between Windows and Android over a local network or phone hotspot. Pair once, choose a device, and share in either direction. Both devices can send and receive at the same time. Transfers run directly between devices without a cloud relay or account.
 
-**0.1.0 preview** · Windows x64 · Android ARM64 · AGPL-3.0-or-later
+**[Download 0.7.0](https://github.com/Ummad-mk/EasyConnect/releases/tag/v0.7.0)** · Windows x64 · Android ARM64 · AGPL-3.0-or-later
 
 [Installation](#installation) · [First transfer](#first-transfer) · [Performance](#performance) · [Build](#build) · [Troubleshooting](#troubleshooting)
 
@@ -14,11 +14,11 @@ Send files between Windows and Android over a local network or phone hotspot. Pa
 
 | Platform | Package | How to install |
 | --- | --- | --- |
-| Windows 10 or 11 x64 | `EasyConnect-0.1.0-Windows-x64-Setup.exe` | Close any portable copy. Run Setup and open EasyConnect from Start. Installation is per user. |
-| Android 8.0+ ARM64 | `EasyConnect-0.1.0-Android-arm64.apk` | Open the signed APK on the phone. If prompted, allow installation from the file manager you trust. |
-| Existing development phone | `EasyConnect-0.1.0-Android-arm64-debug-update.apk` | Only for an existing installation signed with the same debug certificate. Keep this build private. |
+| Windows 10 or 11 x64 | `EasyConnect-0.7.0-Windows-x64-Setup.exe` | Close any portable copy. Run Setup and open EasyConnect from Start. Installation is per user. |
+| Android 8.0+ ARM64 | `EasyConnect-0.7.0-Android-arm64.apk` | Open the signed APK on the phone. If prompted, allow installation from the file manager you trust. |
+| Existing development phone | `EasyConnect-0.7.0-Android-arm64-debug-update.apk` | Only for an existing installation signed with the same debug certificate. Keep this build private. |
 
-Build outputs live in `target/installers` and are excluded from Git. The Windows preview has no Authenticode signature. Check the SHA-256 digest against a trusted copy of the package manifest before running it. The Android release certificate SHA-256 fingerprint for this build is `0c64831611e27512bd5f22b75bcb2a19d524d766b68b591eb4ded51b27fc8ae9`.
+Build outputs live in `target/installers` and are excluded from Git. The Windows installer has no Authenticode signature. Check the SHA-256 digest against a trusted copy of the package manifest before running it. The Android release certificate SHA-256 fingerprint for this build is `0c64831611e27512bd5f22b75bcb2a19d524d766b68b591eb4ded51b27fc8ae9`.
 
 **Upgrading Android** — Android requires a matching signing certificate. A release APK cannot replace a debug install in place. Uninstalling clears the app identity, pairing records, settings and any files still held privately. Save pending files before switching builds and pair again afterward.
 
