@@ -423,6 +423,9 @@ impl EasyConnectView {
             let _ = this.update(cx, |v, cx| {
                 v.status_note = Some(match result {
                     Ok(IpcResponse::Ok { .. }) => "Clipboard sent".into(),
+                    Err(message) | Ok(IpcResponse::Error { message })
+                        if message.contains("clipboard_receive") =>
+                        "On the receiving phone, open Settings → Clipboard and enable Receive from this PC.".into(),
                     Err(message) | Ok(IpcResponse::Error { message }) => message,
                     _ => "Clipboard could not be delivered".into(),
                 });

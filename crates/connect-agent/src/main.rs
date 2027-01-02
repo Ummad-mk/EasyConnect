@@ -3,6 +3,8 @@
 #[cfg(target_os = "windows")]
 mod code_pairing;
 mod consent;
+#[cfg(windows)]
+mod notifications;
 
 struct Download {
     row: connect_ipc::LiveReceive,
@@ -660,6 +662,8 @@ async fn main() -> Result<()> {
                                     offer.items.len(),
                                     consent::DEFAULT_OFFER_EXPIRY_SECS
                                 );
+                                #[cfg(windows)]
+                                notifications::show("Incoming files", &format!("{peer_name} wants to send {} item(s). Open EasyConnect to review.", offer.items.len()));
                                 let approved = tokio::task::block_in_place(|| {
                                     consent_c.wait_decision(
                                         &offer.transfer_id,
@@ -702,6 +706,8 @@ async fn main() -> Result<()> {
                                             completed_at_unix: now_unix(),
                                         });
                                     }
+                                    #[cfg(windows)]
+                                    notifications::show("Files received", &format!("{count} item(s) from {peer_name}"));
                                     RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 }
                                 Ok(IncomingPayload::Clipboard(item)) => {
@@ -1485,6 +1491,7 @@ fn handle_ipc(
                         transfer_id: rec.transfer_id,
                         revision: rec.revision,
                         deduplicated: false,
+                        state: Some(rec.state),
                     }
                 }
                 Some(LocalSendOpOutcome::Deduplicated(rec)) => IpcResponse::TransferQueued {
@@ -1493,6 +1500,7 @@ fn handle_ipc(
                     transfer_id: rec.transfer_id,
                     revision: rec.revision,
                     deduplicated: true,
+                    state: Some(rec.state),
                 },
                 Some(LocalSendOpOutcome::Conflict { .. }) => IpcResponse::Error {
                     message:
@@ -1518,6 +1526,7 @@ fn handle_ipc(
                 transfer_id: rec.transfer_id,
                 revision: rec.revision,
                 deduplicated: true,
+                state: Some(rec.state),
             },
             None => IpcResponse::Error {
                 message: "not_found: no operation found for operation_id".into(),
@@ -1623,6 +1632,11 @@ async fn execute_local_send_job(
         if UPLOADS.lock().unwrap().remove(&tx_id).is_none() {
             return;
         }
+        #[cfg(windows)]
+        let notification = match &result {
+            Ok((_, count, _)) => ("Files sent", format!("{count} item(s) delivered")),
+            Err(_) => ("Transfer failed", "Open EasyConnect Activity for details.".to_owned()),
+        };
         match result {
             Ok((bytes, count, bytes_per_sec)) => {
                 let _ = db.update_local_send_state(&op_id, "completed");
@@ -1653,6 +1667,9 @@ async fn execute_local_send_job(
                 });
             }
         }
+        drop(db);
+        #[cfg(windows)]
+        notifications::show(notification.0, &notification.1);
     }
 }
 

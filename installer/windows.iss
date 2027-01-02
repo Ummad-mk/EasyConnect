@@ -1,4 +1,4 @@
-#define Version "0.7.0"
+#define Version "0.7.1"
 [Setup]
 AppId=EasySystem.EasyConnect
 AppName=EasyConnect
@@ -30,8 +30,13 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{userprograms}\EasyConnect"; Filename: "{app}\easyconnect-ui.exe"
+Name: "{userprograms}\EasyConnect"; Filename: "{app}\easyconnect-ui.exe"; AppUserModelID: "EasySystem.EasyConnect"
 Name: "{userdesktop}\EasyConnect"; Filename: "{app}\easyconnect-ui.exe"; Tasks: desktop
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\easyconnect"; ValueType: string; ValueData: "URL:EasyConnect"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\easyconnect"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\easyconnect\shell\open\command"; ValueType: string; ValueData: """{app}\easyconnect-ui.exe"""
 
 [Run]
 Filename: "{app}\easyconnect-ui.exe"; Description: "Launch EasyConnect"; Flags: postinstall nowait skipifsilent

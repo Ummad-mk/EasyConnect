@@ -374,6 +374,8 @@ pub enum IpcResponse {
         revision: u64,
         #[serde(default)]
         deduplicated: bool,
+        #[serde(default)]
+        state: Option<String>,
     },
     PendingOffers {
         request_id: String,
@@ -813,10 +815,19 @@ mod tests {
             transfer_id: "tx-91".into(),
             revision: 1,
             deduplicated: false,
+            state: None,
         };
         let parsed_queued: IpcResponse =
             serde_json::from_str(&serde_json::to_string(&queued).unwrap()).unwrap();
         assert_eq!(parsed_queued, queued);
+        let mut receipt = serde_json::to_value(&queued).unwrap();
+        receipt.as_object_mut().unwrap().remove("state");
+        assert_eq!(serde_json::from_value::<IpcResponse>(receipt.clone()).unwrap(), queued);
+        receipt["state"] = serde_json::json!("completed");
+        assert!(matches!(
+            serde_json::from_value::<IpcResponse>(receipt).unwrap(),
+            IpcResponse::TransferQueued { state: Some(state), .. } if state == "completed"
+        ));
     }
 
     #[cfg(target_os = "windows")]
