@@ -27,6 +27,7 @@ pub struct TrustedPeerRecord {
 /// Persisted transfer history row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferHistoryRecord {
+    pub bytes_per_sec: Option<u64>,
     pub transfer_id: String,
     pub peer_id: String,
     pub direction: String,
@@ -65,6 +66,31 @@ pub struct Store {
 }
 
 impl Store {
+    /// Change only the display label. A peer name is a private, local nickname.
+    pub fn rename_device(&self, peer: Option<&DeviceId>, name: &str) -> Result<()> {
+        let name = name.trim();
+        if name.is_empty() || connect_core::normalize_device_name(name) != name {
+            return Err(ConnectError::Storage(
+                "Use 1–64 printable characters".into(),
+            ));
+        }
+        if let Some(id) = peer {
+            let changed = self
+                .conn
+                .execute(
+                    "UPDATE trusted_peers SET name = ?1 WHERE device_id = ?2 AND revoked = 0",
+                    params![name, id.as_str()],
+                )
+                .map_err(map_db)?;
+            if changed != 1 {
+                return Err(ConnectError::Storage("Device is no longer paired".into()));
+            }
+            Ok(())
+        } else {
+            self.set_setting("device_name", name)
+        }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -156,6 +182,12 @@ impl Store {
                 ",
             )
             .map_err(map_db)?;
+        if !self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('transfer_history') WHERE name='bytes_per_sec')",
+            [], |r| r.get::<_, bool>(0),
+        ).map_err(map_db)? {
+            self.conn.execute("ALTER TABLE transfer_history ADD COLUMN bytes_per_sec INTEGER", []).map_err(map_db)?;
+        }
         // Additive migration for pre-existing databases without `last_addr`.
         let _ = self
             .conn
@@ -394,8 +426,8 @@ impl Store {
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO transfer_history
-                 (transfer_id, peer_id, direction, total_bytes, item_count, status, error, completed_at_unix)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                 (transfer_id, peer_id, direction, total_bytes, item_count, status, error, completed_at_unix, bytes_per_sec)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     rec.transfer_id,
                     rec.peer_id,
@@ -404,7 +436,8 @@ impl Store {
                     rec.item_count,
                     rec.status,
                     rec.error,
-                    rec.completed_at_unix
+                    rec.completed_at_unix,
+                    rec.bytes_per_sec
                 ],
             )
             .map_err(map_db)?;
@@ -415,7 +448,7 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT transfer_id, peer_id, direction, total_bytes, item_count, status, error, completed_at_unix
+                "SELECT transfer_id, peer_id, direction, total_bytes, item_count, status, error, completed_at_unix, bytes_per_sec
                  FROM transfer_history ORDER BY completed_at_unix DESC LIMIT ?1",
             )
             .map_err(map_db)?;
@@ -430,6 +463,7 @@ impl Store {
                     status: row.get(5)?,
                     error: row.get(6)?,
                     completed_at_unix: row.get(7)?,
+                    bytes_per_sec: row.get(8)?,
                 })
             })
             .map_err(map_db)?;
@@ -533,13 +567,36 @@ impl Store {
         Ok(LocalSendOpOutcome::Created(record.clone()))
     }
 
+    /// A worker may hold a stale queue snapshot while the user cancels.
+    pub fn claim_local_send(&self, operation_id: &str) -> Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE local_send_operations SET state = 'transferring', revision = revision + 1,
+             updated_at_unix = ?2 WHERE operation_id = ?1 AND state = 'queued'",
+                params![operation_id, now_unix()],
+            )
+            .map(|rows| rows == 1)
+            .map_err(map_db)
+    }
+
+    pub fn cancel_local_send(&self, transfer_id: &str) -> Result<bool> {
+        self.conn
+            .execute(
+                "UPDATE local_send_operations SET state = 'cancelled', revision = revision + 1,
+             updated_at_unix = ?2 WHERE transfer_id = ?1 AND state IN ('queued','transferring')",
+                params![transfer_id, now_unix()],
+            )
+            .map(|rows| rows == 1)
+            .map_err(map_db)
+    }
+
     /// Update the lifecycle state and revision of an existing `send_local_files` operation.
     pub fn update_local_send_state(&self, operation_id: &str, state: &str) -> Result<()> {
         self.conn
             .execute(
                 "UPDATE local_send_operations
                  SET state = ?2, revision = revision + 1, updated_at_unix = ?3
-                 WHERE operation_id = ?1",
+                 WHERE operation_id = ?1 AND state != 'cancelled'",
                 params![operation_id, state, now_unix()],
             )
             .map_err(map_db)?;
@@ -560,6 +617,27 @@ impl Store {
             )
             .map_err(map_db)?;
         Ok(())
+    }
+
+    /// Restore a window's job list without passing file paths to the UI.
+    pub fn active_local_sends(&self) -> Result<Vec<LocalSendOpRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT operation_id FROM local_send_operations
+             WHERE state IN ('queued','transferring') ORDER BY created_at_unix LIMIT 512",
+            )
+            .map_err(map_db)?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_db)?;
+        let mut jobs = Vec::new();
+        for id in ids {
+            if let Some(job) = self.get_local_send_operation(&id.map_err(map_db)?)? {
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
     }
 
     /// Return queued `send_local_files` operations along with their persisted source paths.
@@ -649,6 +727,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn history_speed_survives_migration_and_reopen() {
+        let store = Store::open_in_memory().unwrap();
+        store.conn.execute("ALTER TABLE transfer_history DROP COLUMN bytes_per_sec", []).unwrap();
+        store.conn.execute("INSERT INTO transfer_history VALUES ('old','peer','send',10,1,'ok',NULL,1)", []).unwrap();
+        store.init_schema().unwrap();
+        let mut row = store.list_history(1).unwrap().remove(0);
+        assert_eq!(row.bytes_per_sec, None);
+        row.transfer_id = "new".into();
+        row.bytes_per_sec = Some(74_500_000);
+        row.completed_at_unix = 2;
+        store.record_transfer(&row).unwrap();
+        store.init_schema().unwrap();
+        let saved = store.list_history(2).unwrap();
+        assert_eq!(saved[0].bytes_per_sec, Some(74_500_000));
+        assert_eq!(saved[1].bytes_per_sec, None);
+    }
+
+    #[test]
     fn peer_permissions_revocation_and_journal() {
         let store = Store::open_in_memory().unwrap();
         let fp = Fingerprint::from_digest_bytes(&[0x33; 32]).unwrap();
@@ -697,6 +793,77 @@ mod tests {
 
         assert!(store.revoke_peer(&id).unwrap());
         assert!(!store.is_trusted_fingerprint(&fp).unwrap());
+    }
+
+    #[test]
+    fn rename_and_receive_modes_are_per_peer() {
+        let db = Store::open_in_memory().unwrap();
+        let fp = Fingerprint::from_digest_bytes(&[0x14; 32]).unwrap();
+        let id = fp.device_id();
+        db.add_trusted_peer(&id, "Phone", DeviceOs::Android, &fp)
+            .unwrap();
+        db.rename_device(None, "  Office  ").unwrap();
+        db.set_permission(&id, Capability::TransferReceive, PermissionDecision::Allow)
+            .unwrap();
+        db.rename_device(Some(&id), "Personal").unwrap();
+        assert_eq!(
+            db.get_setting("device_name").unwrap().as_deref(),
+            Some("Office")
+        );
+        assert_eq!(db.get_peer(&id).unwrap().unwrap().name, "Personal");
+        assert!(db.rename_device(Some(&id), " ").is_err());
+        assert!(db.rename_device(None, &"x".repeat(65)).is_err());
+        assert_eq!(
+            db.get_policy(&id)
+                .unwrap()
+                .decision(Capability::TransferReceive),
+            PermissionDecision::Allow
+        );
+        db.set_permission(&id, Capability::TransferReceive, PermissionDecision::Prompt)
+            .unwrap();
+        assert_eq!(
+            db.get_policy(&id)
+                .unwrap()
+                .decision(Capability::TransferReceive),
+            PermissionDecision::Prompt
+        );
+        assert!(db.is_trusted_fingerprint(&fp).unwrap());
+    }
+
+    #[test]
+    fn cancellation_wins_against_stale_workers() {
+        for running in [false, true] {
+            let db = Store::open_in_memory().unwrap();
+            let op = LocalSendOpRecord {
+                operation_id: "op".into(),
+                request_fingerprint: "request".into(),
+                transfer_id: "tx".into(),
+                device_id: "peer".into(),
+                item_count: 1,
+                total_bytes: 16,
+                revision: 1,
+                state: "queued".into(),
+                created_at_unix: 1,
+                updated_at_unix: 1,
+            };
+            db.create_or_get_local_send_operation(&op).unwrap();
+            db.save_local_send_sources("op", &["test.txt".into()])
+                .unwrap();
+            if running {
+                assert!(db.claim_local_send("op").unwrap());
+            }
+            assert_eq!(db.active_local_sends().unwrap().len(), 1);
+            assert!(db.cancel_local_send("tx").unwrap());
+            assert!(!db.cancel_local_send("tx").unwrap());
+            assert!(!db.claim_local_send("op").unwrap());
+            db.update_local_send_state("op", "completed").unwrap();
+            assert_eq!(
+                db.get_local_send_operation("op").unwrap().unwrap().state,
+                "cancelled"
+            );
+            assert!(db.list_queued_local_sends().unwrap().is_empty());
+            assert!(db.active_local_sends().unwrap().is_empty());
+        }
     }
 
     #[test]
