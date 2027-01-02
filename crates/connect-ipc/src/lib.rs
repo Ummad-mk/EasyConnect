@@ -13,6 +13,8 @@ pub const MAX_IPC_MESSAGE: usize = 1 << 20;
 /// Summary of a completed or failed transfer returned over local IPC.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferHistoryItem {
+    #[serde(default)]
+    pub bytes_per_sec: Option<u64>,
     pub transfer_id: String,
     pub peer_id: String,
     pub direction: String,
@@ -21,6 +23,16 @@ pub struct TransferHistoryItem {
     pub status: String,
     pub error: Option<String>,
     pub completed_at_unix: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveReceive {
+    pub id: u64,
+    pub peer: String,
+    pub items: usize,
+    pub total: u64,
+    pub received: u64,
+    pub bytes_per_sec: Option<u64>,
 }
 
 /// A single capability grant returned over local IPC.
@@ -116,12 +128,56 @@ pub struct PendingOfferDto {
     pub claim_expires_at_unix: Option<i64>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSendSummary {
+    pub operation_id: String,
+    pub transfer_id: String,
+    pub device_id: String,
+    pub item_count: u32,
+    pub total_bytes: u64,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairStage {
+    Waiting {
+        code: String,
+        expires: i64,
+        port: u16,
+    },
+    Verify {
+        name: String,
+        comparison: String,
+    },
+    Confirmed,
+    Finished {
+        message: String,
+    },
+}
+
 /// Requests sent by local EasySystem clients to `connect-agent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum IpcRequest {
+    ListReceives,
     Ping,
     Status,
+    StartPairing,
+    PairStatus {
+        session: String,
+    },
+    DecidePair {
+        session: String,
+        accept: bool,
+    },
+    RenameDevice {
+        device_id: Option<String>,
+        name: String,
+    },
+    ListLocalSends,
+    LocalSendStatus {
+        operation_id: String,
+    },
     ListPeers,
     History {
         limit: usize,
@@ -237,6 +293,20 @@ pub enum IpcRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IpcResponse {
+    Receives { rows: Vec<LiveReceive>, generation: u64 },
+    PairState {
+        session: String,
+        stage: PairStage,
+    },
+    LocalSends {
+        jobs: Vec<LocalSendSummary>,
+    },
+    LocalSendState {
+        #[serde(default)]
+        link_bps: u64,
+        state: String,
+        sent: u64,
+    },
     Pong {
         version: u32,
     },

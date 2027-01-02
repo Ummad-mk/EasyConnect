@@ -1,6 +1,24 @@
 //! Standalone per-user EasyConnect agent & CLI controller.
 
+#[cfg(target_os = "windows")]
+mod code_pairing;
 mod consent;
+
+struct Download {
+    row: connect_ipc::LiveReceive,
+    meter: Arc<transfer_wire::ReceiveProgress>,
+}
+static DOWNLOADS: std::sync::LazyLock<Mutex<std::collections::BTreeMap<u64, Download>>> =
+    std::sync::LazyLock::new(Default::default);
+static RECEIVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct LiveSend {
+    link_bps: u64,
+    progress: Arc<std::sync::atomic::AtomicU64>,
+    cancel: tokio::sync::oneshot::Sender<()>,
+}
+static UPLOADS: std::sync::LazyLock<Mutex<std::collections::HashMap<String, LiveSend>>> =
+    std::sync::LazyLock::new(Default::default);
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 mod remote_service;
 
@@ -25,8 +43,50 @@ use connect_transfer::collect_sources;
 use connect_transport::discovery::{CandidateTracker, DiscoveryService};
 use connect_transport::{
     IncomingPayload, SessionCoordinator, TransportEndpoint, clipboard_wire, pairing,
-    receive_incoming, transfer_wire,
+    dispatch::receive_metered, transfer_wire,
 };
+
+fn configured_inbox(state: &std::path::Path) -> PathBuf {
+    let legacy = state.join("Received");
+    let preference = std::fs::read(state.join("ui-settings.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|settings| settings["receive_dir"].as_str().map(PathBuf::from));
+    preference
+        .filter(|path| path.is_absolute() && path != &legacy)
+        .or_else(dirs::download_dir)
+        .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
+        .unwrap_or(legacy)
+}
+
+#[cfg(test)]
+#[test]
+fn downloads_replaces_legacy_but_preserves_personal_folder() {
+    let folder = std::env::temp_dir().join(format!(
+        "easyconnect-inbox-test-{}-{}",
+        std::process::id(),
+        now_unix()
+    ));
+    std::fs::create_dir(&folder).unwrap();
+    let settings = folder.join("ui-settings.json");
+    let defaults = configured_inbox(&folder);
+    if let Some(downloads) = dirs::download_dir() {
+        assert_eq!(defaults, downloads);
+    }
+    for (path, expected) in [
+        (folder.join("Received"), defaults),
+        (folder.join("Personal"), folder.join("Personal")),
+    ] {
+        std::fs::write(
+            &settings,
+            serde_json::json!({"receive_dir":path}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(configured_inbox(&folder), expected);
+    }
+    std::fs::remove_file(settings).unwrap();
+    std::fs::remove_dir(folder).unwrap();
+}
 
 fn default_state_dir() -> PathBuf {
     #[cfg(target_os = "windows")]
@@ -317,7 +377,9 @@ async fn main() -> Result<()> {
             let ep = TransportEndpoint::bind("0.0.0.0:0".parse()?, Arc::new(identity))?;
             let (conn, _) = ep.connect(target_addr, Some(&peer.fingerprint)).await?;
             let tx_id = format!("tx-{}-{}", std::process::id(), now_unix());
-            let result = transfer_wire::send_transfer(&conn, &tx_id, &items, &sources).await;
+            let result = transfer_wire::send_transfer_timed(&conn, &tx_id, &items, &sources).await;
+            let bytes_per_sec = result.as_ref().ok().and_then(|t| t.average_bps());
+            let result = result.map(|_| ());
             conn.close(0u32.into(), b"done");
             ep.wait_idle().await;
             let (status, error) = match &result {
@@ -326,6 +388,7 @@ async fn main() -> Result<()> {
             };
             let _ = store.record_transfer(&TransferHistoryRecord {
                 transfer_id: tx_id.clone(),
+                bytes_per_sec,
                 peer_id: dev_id.to_string(),
                 direction: "send".into(),
                 total_bytes,
@@ -368,13 +431,23 @@ async fn main() -> Result<()> {
             let bind_addr: SocketAddr = arg_value(&args, "--bind")
                 .unwrap_or_else(|| "0.0.0.0:0".into())
                 .parse()?;
-            let inbox = PathBuf::from(
-                arg_value(&args, "--inbox")
-                    .unwrap_or_else(|| state_dir.join("Received").to_string_lossy().to_string()),
-            );
+            let override_dir = arg_value(&args, "--inbox").map(PathBuf::from);
+            let inbox = override_dir
+                .clone()
+                .unwrap_or_else(|| configured_inbox(&state_dir));
             let initial_vis = match arg_value(&args, "--visibility") {
                 Some(v) => parse_visibility(&v)?,
-                None => Visibility::Trusted,
+                None => {
+                    let hidden = std::fs::read(state_dir.join("ui-settings.json"))
+                        .ok()
+                        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                        .is_some_and(|settings| settings["visibility_mode"] == "hidden");
+                    if hidden {
+                        Visibility::Off
+                    } else {
+                        Visibility::Trusted
+                    }
+                }
             };
             let no_mdns = args.iter().any(|a| a == "--no-mdns");
 
@@ -451,6 +524,7 @@ async fn main() -> Result<()> {
                 let remote_c = remote_service.clone();
                 let consent_c = consent_registry.clone();
                 let shutdown_c = shutdown.clone();
+                let codes = code_pairing::Controller::default();
                 let hint_c = dev_id[..dev_id.len().min(12)].to_string();
 
                 std::thread::Builder::new()
@@ -475,6 +549,7 @@ async fn main() -> Result<()> {
                                 &remote_c,
                                 &consent_c,
                                 &shutdown_c,
+                                &codes,
                             )
                         });
                     })?;
@@ -484,7 +559,7 @@ async fn main() -> Result<()> {
             // a peer appears over mDNS, reconnects, or the user enqueues a new offline send.
             {
                 let store_w = store.clone();
-                let sessions_w = sessions.clone();
+
                 let cands_w = candidates.clone();
                 let id_w = identity.clone();
                 let wake_w = queue_wake.clone();
@@ -498,7 +573,7 @@ async fn main() -> Result<()> {
                             _ = wake_w.notified() => {}
                             _ = tick.tick() => {}
                         }
-                        drain_offline_queue(&store_w, &sessions_w, &cands_w, &id_w).await;
+                        drain_offline_queue(&store_w, &cands_w, &id_w).await;
                     }
                 });
             }
@@ -527,13 +602,13 @@ async fn main() -> Result<()> {
                                 conn.close(2u32.into(), b"untrusted peer");
                                 continue;
                             }
-                            let _ = db.update_peer_endpoint(&peer_id, &conn.remote_address().to_string());
+                            // Never cache an incoming connection’s ephemeral source port.
                             db.get_policy(&peer_id).unwrap_or_default()
                         };
 
                         sessions.register(peer_id.clone(), conn.clone());
                         queue_wake.notify_one();
-                        let inbox_c = inbox.clone();
+                        let inbox_c = override_dir.clone().unwrap_or_else(||configured_inbox(&state_dir));
                         let store_c = store.clone();
                         let sessions_c = sessions.clone();
                         let clip_c = clipboard_queue.clone();
@@ -545,7 +620,18 @@ async fn main() -> Result<()> {
                             .map(|p| p.name)
                             .unwrap_or_else(|| peer_id.to_string());
                         tokio::spawn(async move {
-                            let res = receive_incoming(&conn, &inbox_c, &policy, |offer| {
+                            let meter = Arc::new(transfer_wire::ReceiveProgress::default());
+                            let key = conn.stable_id() as u64;
+                            let res = receive_metered(&conn, &inbox_c, &policy, |offer| {
+                                let track = || {
+                                    DOWNLOADS.lock().unwrap().insert(key, Download {
+                                        row: connect_ipc::LiveReceive {
+                                            id: key, peer: peer_name.clone(), items: offer.items.len(),
+                                            total: offer.total_bytes, received: 0, bytes_per_sec: None,
+                                        },
+                                        meter: meter.clone(),
+                                    });
+                                };
                                 if policy.decision(Capability::TransferReceive)
                                     == PermissionDecision::Allow
                                 {
@@ -555,6 +641,7 @@ async fn main() -> Result<()> {
                                         offer.total_bytes,
                                         offer.items.len(),
                                     );
+                                    track();
                                     return true;
                                 }
                                 let rx = consent_c.register_incoming(
@@ -588,20 +675,24 @@ async fn main() -> Result<()> {
                                         offer.transfer_id
                                     );
                                 }
+                                if approved { track(); }
                                 approved
-                            })
+                            }, meter.clone())
                             .await;
+                            DOWNLOADS.lock().unwrap().remove(&key);
                             match &res {
                                 Ok(IncomingPayload::Transfer {
                                     transfer_id: tx,
                                     total_bytes: bytes,
                                     item_count: count,
+                                    bytes_per_sec,
                                 }) => {
                                     println!("Received {tx}: {bytes} bytes in {count} item(s)");
                                     if let Ok(db) = store_c.lock() {
                                         let _ = db.clear_journal(tx);
                                         let _ = db.record_transfer(&TransferHistoryRecord {
                                             transfer_id: tx.clone(),
+                                            bytes_per_sec: *bytes_per_sec,
                                             peer_id: peer_id.to_string(),
                                             direction: "receive".into(),
                                             total_bytes: *bytes,
@@ -611,16 +702,13 @@ async fn main() -> Result<()> {
                                             completed_at_unix: now_unix(),
                                         });
                                     }
+                                    RECEIVED.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 }
                                 Ok(IncomingPayload::Clipboard(item)) => {
-                                    if let Ok(mut q) = clip_c.lock()
+                                    if item.origin_device == peer_id && let Ok(mut q) = clip_c.lock()
                                         && q.push(item.clone(), now_unix())
                                     {
-                                        println!(
-                                            "Queued remote clipboard event {} from {peer_id} ({} bytes)",
-                                            item.event_id,
-                                            item.text.len()
-                                        );
+                                        tracing::debug!("Queued an EasyClip item");
                                     }
                                 }
                                 Err(e) => {
@@ -630,6 +718,7 @@ async fn main() -> Result<()> {
                                         && let Ok(db) = store_c.lock()
                                     {
                                         let _ = db.record_transfer(&TransferHistoryRecord {
+                                            bytes_per_sec: None,
                                             transfer_id: format!("rx-err-{}", now_unix()),
                                             peer_id: peer_id.to_string(),
                                             direction: "receive".into(),
@@ -727,8 +816,92 @@ fn handle_ipc(
     remote_service: &Arc<Mutex<remote_service::RemoteService>>,
     consent_registry: &Arc<consent::PendingOfferRegistry>,
     shutdown: &Arc<tokio::sync::Notify>,
+    codes: &code_pairing::Controller,
 ) -> IpcResponse {
     match req {
+        IpcRequest::StartPairing
+        | IpcRequest::PairStatus { .. }
+        | IpcRequest::DecidePair { .. } => codes
+            .handle(req, rt_handle, identity, store, port, dev_name)
+            .unwrap_or_else(|e| IpcResponse::Error {
+                message: e.to_string(),
+            }),
+        IpcRequest::RenameDevice { device_id, name } => {
+            let result = (|| -> Result<()> {
+                let id = device_id.as_deref().map(DeviceId::parse).transpose()?;
+                store
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Storage unavailable"))?
+                    .rename_device(id.as_ref(), &name)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => IpcResponse::Ok {
+                    message: "Name saved".into(),
+                },
+                Err(e) => IpcResponse::Error {
+                    message: e.to_string(),
+                },
+            }
+        }
+        IpcRequest::ListLocalSends => {
+            let Ok(db) = store.lock() else {
+                return IpcResponse::Error {
+                    message: "Storage unavailable".into(),
+                };
+            };
+            let Ok(active) = db.active_local_sends() else {
+                return IpcResponse::Error {
+                    message: "Could not read queue".into(),
+                };
+            };
+            let uploads = UPLOADS.lock().unwrap();
+            let jobs = active
+                .into_iter()
+                .filter(|rec| rec.state == "queued" || uploads.contains_key(&rec.transfer_id))
+                .map(|rec| connect_ipc::LocalSendSummary {
+                    operation_id: rec.operation_id,
+                    transfer_id: rec.transfer_id,
+                    device_id: rec.device_id,
+                    item_count: rec.item_count,
+                    total_bytes: rec.total_bytes,
+                    revision: rec.revision,
+                })
+                .collect();
+            IpcResponse::LocalSends { jobs }
+        }
+        IpcRequest::ListReceives => IpcResponse::Receives {
+            generation: RECEIVED.load(std::sync::atomic::Ordering::Acquire),
+            rows: DOWNLOADS.lock().unwrap().values().map(|d| {
+                let mut row = d.row.clone();
+                (row.received, row.bytes_per_sec) = d.meter.snapshot();
+                row
+            }).collect(),
+        },
+        IpcRequest::LocalSendStatus { operation_id } => {
+            let rec = store
+                .lock()
+                .ok()
+                .and_then(|db| db.get_local_send_operation(&operation_id).ok().flatten());
+            match rec {
+                Some(rec) => {
+                    let (sent, link_bps) = UPLOADS
+                        .lock()
+                        .unwrap()
+                        .get(&rec.transfer_id)
+                        .map(|s| (s.progress.load(std::sync::atomic::Ordering::Relaxed), s.link_bps))
+                        .unwrap_or_default();
+                    IpcResponse::LocalSendState {
+                        link_bps,
+                        state: rec.state,
+                        sent,
+                    }
+                }
+                None => IpcResponse::Error {
+                    message: "Send not found".into(),
+                },
+            }
+        }
         IpcRequest::Ping => IpcResponse::Pong {
             version: IPC_VERSION,
         },
@@ -747,7 +920,11 @@ fn handle_ipc(
             IpcResponse::Status {
                 version: IPC_VERSION,
                 device_id: dev_id.to_string(),
-                device_name: dev_name.to_string(),
+                device_name: store
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.get_setting("device_name").ok().flatten())
+                    .unwrap_or_else(|| dev_name.to_string()),
                 visibility: vis,
                 trusted_count,
                 active_sessions: sessions.active_peer_count(),
@@ -790,6 +967,7 @@ fn handle_ipc(
                 .unwrap_or_default()
                 .into_iter()
                 .map(|r| TransferHistoryItem {
+                    bytes_per_sec: r.bytes_per_sec,
                     transfer_id: r.transfer_id,
                     peer_id: r.peer_id,
                     direction: r.direction,
@@ -1157,12 +1335,37 @@ fn handle_ipc(
                 message: "remote service lock poisoned".into(),
             },
         },
-        IpcRequest::CancelTransfer { transfer_id } => match remote_service.lock() {
-            Ok(mut svc) => svc.cancel_transfer(&transfer_id),
-            Err(_) => IpcResponse::Error {
-                message: "remote service lock poisoned".into(),
-            },
-        },
+        IpcRequest::CancelTransfer { transfer_id } => {
+            {
+                let Ok(db) = store.lock() else {
+                    return IpcResponse::Error {
+                        message: "Storage unavailable".into(),
+                    };
+                };
+                match db.cancel_local_send(&transfer_id) {
+                    Ok(true) => {
+                        if let Some(live) = UPLOADS.lock().unwrap().remove(&transfer_id) {
+                            let _ = live.cancel.send(());
+                        }
+                        return IpcResponse::Ok {
+                            message: "Transfer cancelled".into(),
+                        };
+                    }
+                    Err(e) => {
+                        return IpcResponse::Error {
+                            message: e.to_string(),
+                        };
+                    }
+                    Ok(false) => {}
+                }
+            }
+            match remote_service.lock() {
+                Ok(mut svc) => svc.cancel_transfer(&transfer_id),
+                Err(_) => IpcResponse::Error {
+                    message: "Remote service unavailable".into(),
+                },
+            }
+        }
         IpcRequest::ResumeTransfer {
             transfer_id,
             peer_id,
@@ -1238,7 +1441,10 @@ fn handle_ipc(
             };
             let fp = consent::request_fingerprint(&target_id.to_string(), &canonical_paths);
             let now = now_unix();
-            let candidate_tx_id = format!("tx-{}", &fp[..16]);
+            let candidate_tx_id = format!(
+                "tx-{}",
+                &consent::request_fingerprint(&operation_id, &canonical_paths)[..24]
+            );
             let record = LocalSendOpRecord {
                 operation_id: operation_id.clone(),
                 request_fingerprint: fp,
@@ -1263,21 +1469,16 @@ fn handle_ipc(
                         .map(|p| p.to_string_lossy().to_string())
                         .collect();
                     if let Ok(db) = store.lock() {
-                        let _ = db.save_local_send_sources(&rec.operation_id, &raw_paths);
+                        if let Err(e) = db.save_local_send_sources(&rec.operation_id, &raw_paths) {
+                            let _ = db.update_local_send_state(&rec.operation_id, "failed");
+                            return IpcResponse::Error {
+                                message: e.to_string(),
+                            };
+                        }
                     }
-                    if let Some(conn) = sessions.get_live(&target_id) {
-                        let store_w = store.clone();
-                        let op_id = rec.operation_id.clone();
-                        let tx_id = rec.transfer_id.clone();
-                        let peer_s = target_id.to_string();
-                        let paths_w = canonical_paths;
-                        rt_handle.spawn(async move {
-                            execute_local_send_job(store_w, conn, op_id, tx_id, peer_s, paths_w)
-                                .await;
-                        });
-                    } else {
-                        queue_wake.notify_one();
-                    }
+                    // Inbound connections carry one offer only. Dial the listener
+                    // independently so both devices can send and receive at once.
+                    queue_wake.notify_one();
                     IpcResponse::TransferQueued {
                         request_id,
                         operation_id: rec.operation_id,
@@ -1376,27 +1577,61 @@ async fn execute_local_send_job(
     peer_s: String,
     paths_w: Vec<PathBuf>,
 ) {
-    if let Ok(db) = store.lock() {
-        let _ = db.update_local_send_state(&op_id, "transferring");
+    let (cancel, cancelled) = tokio::sync::oneshot::channel();
+    let progress = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    {
+        let Ok(db) = store.lock() else { return };
+        if !db.claim_local_send(&op_id).unwrap_or(false) {
+            return;
+        }
+        UPLOADS.lock().unwrap().insert(
+            tx_id.clone(),
+            LiveSend {
+                #[cfg(windows)]
+                link_bps: connect_transport::link_bps(conn.remote_address()),
+                #[cfg(not(windows))]
+                link_bps: 0,
+                progress: progress.clone(),
+                cancel,
+            },
+        );
     }
-    let result = match collect_sources(&paths_w) {
+    let result = match collect_sources(&paths_w).map_err(|err| match err {
+        connect_core::ConnectError::Io(ref io) if io.kind() == std::io::ErrorKind::NotFound =>
+            connect_core::ConnectError::Protocol("A selected file or folder moved or was removed. Select it again.".into()),
+        other => other,
+    }) {
         Ok((items, sources)) => {
             let total: u64 = items.iter().map(|i| i.size).sum();
-            transfer_wire::send_transfer_timed(&conn, &tx_id, &items, &sources)
-                .await
-                .map(|_| (total, items.len() as u32))
+            let sources = sources
+                .into_iter()
+                .map(|path| path.map(transfer_wire::TransferSource::Path))
+                .collect();
+            tokio::select! {
+                biased;
+                _ = cancelled => {
+                    conn.close(1u32.into(), b"cancelled");
+                    return;
+                }
+                result = transfer_wire::send_with_progress(&conn, &tx_id, &items, sources,
+                    transfer_wire::MAX_PARALLEL_STREAMS, Some(progress)) => result.map(|t|(total, items.len() as u32, t.average_bps())),
+            }
         }
         Err(e) => Err(e),
     };
     if let Ok(db) = store.lock() {
+        if UPLOADS.lock().unwrap().remove(&tx_id).is_none() {
+            return;
+        }
         match result {
-            Ok((bytes, count)) => {
+            Ok((bytes, count, bytes_per_sec)) => {
                 let _ = db.update_local_send_state(&op_id, "completed");
                 let _ = db.record_transfer(&TransferHistoryRecord {
                     transfer_id: tx_id,
                     peer_id: peer_s,
                     direction: "send".into(),
                     total_bytes: bytes,
+                    bytes_per_sec,
                     item_count: count,
                     status: "ok".into(),
                     error: None,
@@ -1410,6 +1645,7 @@ async fn execute_local_send_job(
                     peer_id: peer_s,
                     direction: "send".into(),
                     total_bytes: 0,
+                    bytes_per_sec: None,
                     item_count: 0,
                     status: "error".into(),
                     error: Some(e.to_string()),
@@ -1422,7 +1658,6 @@ async fn execute_local_send_job(
 
 async fn drain_offline_queue(
     store: &Arc<Mutex<Store>>,
-    sessions: &Arc<SessionCoordinator>,
     candidates: &Arc<Mutex<CandidateTracker>>,
     identity: &Arc<Identity>,
 ) {
@@ -1459,18 +1694,6 @@ async fn drain_offline_queue(
         };
 
         let paths: Vec<PathBuf> = raw_paths.into_iter().map(PathBuf::from).collect();
-        if let Some(conn) = sessions.get_live(&target_id) {
-            execute_local_send_job(
-                store.clone(),
-                conn,
-                rec.operation_id,
-                rec.transfer_id,
-                rec.device_id,
-                paths,
-            )
-            .await;
-            continue;
-        }
 
         // Build candidate list: live mDNS candidates first, then last authenticated endpoint.
         let mut dial_addrs: Vec<SocketAddr> = candidates
@@ -1491,8 +1714,21 @@ async fn drain_offline_queue(
         let Ok(ep) = TransportEndpoint::bind("0.0.0.0:0".parse().unwrap(), identity.clone()) else {
             continue;
         };
-        for addr in dial_addrs {
-            if let Ok((conn, _)) = ep.connect(addr, Some(&peer.fingerprint)).await {
+        {
+            if !store
+                .lock()
+                .ok()
+                .and_then(|db| {
+                    db.get_local_send_operation(&rec.operation_id)
+                        .ok()
+                        .flatten()
+                })
+                .is_some_and(|op| op.state == "queued")
+            {
+                continue;
+            }
+            if let Ok(conn) = ep.connect_preferred(dial_addrs, &peer.fingerprint).await {
+                let addr = conn.remote_address();
                 if let Ok(db) = store.lock() {
                     let _ = db.update_peer_endpoint(&target_id, &addr.to_string());
                 }
@@ -1507,7 +1743,6 @@ async fn drain_offline_queue(
                 .await;
                 conn.close(0u32.into(), b"done");
                 ep.wait_idle().await;
-                break;
             }
         }
         ep.close();
