@@ -9,6 +9,73 @@ use connect_protocol::{
 
 use crate::tls;
 
+/// Only used on the temporary pairing endpoint. The existing channel-bound
+/// comparison and explicit approvals remain mandatory after code entry.
+pub fn generate_join_code() -> Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let rng = SystemRandom::new();
+    let mut code = String::with_capacity(8);
+    while code.len() < 8 {
+        let mut bytes = [0; 8];
+        rng.fill(&mut bytes)
+            .map_err(|_| ConnectError::Pairing("Cannot generate code".into()))?;
+        for byte in bytes {
+            if byte < 250 && code.len() < 8 {
+                code.push(char::from(b'0' + byte % 10));
+            }
+        }
+    }
+    Ok(code)
+}
+
+pub async fn accept_code(
+    conn: &quinn::Connection,
+    code: &str,
+    invite: &PairingInvite,
+) -> Result<bool> {
+    let (mut send, mut recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| ConnectError::Transport(e.to_string()))?;
+    let entered: String = read_frame(&mut recv, 16).await?;
+    let matched = entered == code;
+    let response = if matched {
+        Some(invite.to_qr_json()?)
+    } else {
+        None
+    };
+    write_frame(&mut send, &response, 8192).await?;
+    let _ = send.finish();
+    if !matched {
+        let _ = send.stopped().await;
+    }
+    Ok(matched)
+}
+
+pub async fn request_invite(
+    conn: &quinn::Connection,
+    code: &str,
+    peer: &Fingerprint,
+) -> Result<PairingInvite> {
+    if code.len() != 8 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(ConnectError::Pairing("Enter eight digits".into()));
+    }
+    let (mut send, mut recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| ConnectError::Transport(e.to_string()))?;
+    write_frame(&mut send, &code, 16).await?;
+    let _ = send.finish();
+    let json: Option<String> = read_frame(&mut recv, 8192).await?;
+    let invite = PairingInvite::from_qr_json(
+        &json.ok_or_else(|| ConnectError::Pairing("Incorrect code".into()))?,
+    )?;
+    if &invite.fingerprint != peer || invite.endpoint.port() == 0 {
+        return Err(ConnectError::Pairing("Invalid pairing endpoint".into()));
+    }
+    Ok(invite)
+}
+
 /// Outcome of a mutually confirmed pairing handshake.
 #[derive(Clone, Debug)]
 pub struct PairedPeer {
@@ -130,6 +197,30 @@ pub async fn pair_as_responder<F>(
 where
     F: FnOnce(&str, &str) -> bool,
 {
+    pair_as_responder_async(
+        conn,
+        my_fp,
+        my_name,
+        initiator_fp,
+        registry,
+        |code, name| std::future::ready(confirm(&code, &name)),
+    )
+    .await
+}
+
+/// Nonblocking confirmation for interactive desktop sessions.
+pub async fn pair_as_responder_async<F, Fut>(
+    conn: &quinn::Connection,
+    my_fp: &Fingerprint,
+    my_name: &str,
+    initiator_fp: &Fingerprint,
+    registry: &mut InviteRegistry,
+    confirm: F,
+) -> Result<PairedPeer>
+where
+    F: FnOnce(String, String) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
     let (mut send, mut recv) = conn
         .accept_bi()
         .await
@@ -195,7 +286,7 @@ where
 
     let code = tls::pairing_code(conn, &invite.invite_id, &invite.nonce, initiator_fp, my_fp)?;
     let peer_name = normalize_device_name(&pair_req.display_name);
-    let user_ok = confirm(&code, &peer_name);
+    let user_ok = confirm(code.clone(), peer_name.clone()).await;
 
     let remote_confirm = match read_frame::<_, Message>(&mut recv, MAX_CONTROL_FRAME).await? {
         Message::PairConfirm(c) => c,

@@ -18,6 +18,66 @@ use connect_transport::{
 };
 
 #[tokio::test]
+async fn digits_gate_invite_and_preserve_channel_verification() {
+    let a = Arc::new(Identity::generate().unwrap());
+    let b = Arc::new(Identity::generate().unwrap());
+    let host = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), a.clone()).unwrap();
+    let client = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), b.clone()).unwrap();
+    let addr = host.local_addr().unwrap();
+    let code = pairing::generate_join_code().unwrap();
+    assert_eq!(code.len(), 8);
+    assert!(code.bytes().all(|n| n.is_ascii_digit()));
+    let host_task = tokio::spawn(async move {
+        let invite =
+            PairingInvite::generate(a.fingerprint.clone(), addr, "Desktop".into(), 60).unwrap();
+        let (bad, _) = host.accept().await.unwrap().unwrap();
+        assert!(
+            !pairing::accept_code(&bad, "00123456", &invite)
+                .await
+                .unwrap()
+        );
+        let (conn, fp) = host.accept().await.unwrap().unwrap();
+        assert!(
+            pairing::accept_code(&conn, "00123456", &invite)
+                .await
+                .unwrap()
+        );
+        let mut registry = InviteRegistry::default();
+        registry.register(invite);
+        let peer = pairing::pair_as_responder_async(
+            &conn,
+            &a.fingerprint,
+            "Desktop",
+            &fp,
+            &mut registry,
+            |_, name| async move { name == "Mobile" },
+        )
+        .await
+        .unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+        peer.verification_code
+    });
+    let (bad, fp) = client.connect(addr, None).await.unwrap();
+    assert!(
+        pairing::request_invite(&bad, "99999999", &fp)
+            .await
+            .is_err()
+    );
+    let (conn, fp) = client.connect(addr, None).await.unwrap();
+    let invite = pairing::request_invite(&conn, "00123456", &fp)
+        .await
+        .unwrap();
+    let peer =
+        pairing::pair_as_initiator(&conn, &b.fingerprint, "Mobile", &invite, &fp, |_, name| {
+            name == "Desktop"
+        })
+        .await
+        .unwrap();
+    conn.close(0u32.into(), b"done");
+    assert_eq!(host_task.await.unwrap(), peer.verification_code);
+}
+
+#[tokio::test]
 async fn valid_pairing_produces_matching_code_and_rejects_replay() {
     let id_a = Arc::new(Identity::generate().unwrap());
     let id_b = Arc::new(Identity::generate().unwrap());
@@ -156,9 +216,26 @@ async fn easydrop_transfer_verifies_integrity_and_handles_zero_byte_and_resume()
         .connect(recv_addr, Some(&id_recv.fingerprint))
         .await
         .unwrap();
-    transfer_wire::send_transfer(&conn, tx_id, &items, &sources)
-        .await
-        .unwrap();
+    let bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let sources = sources
+        .into_iter()
+        .map(|path| path.map(transfer_wire::TransferSource::Path))
+        .collect();
+    let timings = transfer_wire::send_with_progress(
+        &conn,
+        tx_id,
+        &items,
+        sources,
+        transfer_wire::MAX_PARALLEL_STREAMS,
+        Some(bytes.clone()),
+    )
+    .await
+    .unwrap();
+    assert!(timings.bytes_sent > 0);
+    assert_eq!(
+        bytes.load(std::sync::atomic::Ordering::Relaxed),
+        timings.bytes_sent
+    );
     conn.close(0u32.into(), b"done");
     ep_send.wait_idle().await;
 
@@ -543,7 +620,11 @@ async fn streaming_single_pass_transfer_reports_stage_timings() {
     let src_dir = tempfile::tempdir().unwrap();
     let dst_dir = tempfile::tempdir().unwrap();
     let file_path = src_dir.path().join("video_sample.bin");
-    let data: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 239) as u8).collect();
+    // Span several send windows and finish on a partial block. Corrupt reuse
+    // of any in-flight buffer must be caught by the destination hash below.
+    let data: Vec<u8> = (0..(6 * 1024 * 1024 + 137))
+        .map(|i| (i % 239) as u8)
+        .collect();
     std::fs::write(&file_path, &data).unwrap();
     let expected = blake3_file(&file_path).unwrap();
     let (items, sources) = collect_sources(&[file_path]).unwrap();
@@ -595,4 +676,32 @@ fn now_unix() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn failed_route_falls_back_before_offering_and_missing_folder_is_recreated() {
+    let a = Arc::new(Identity::generate().unwrap());
+    let b = Arc::new(Identity::generate().unwrap());
+    let receiver = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), a.clone()).unwrap();
+    let sender = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), b).unwrap();
+    let good = receiver.local_addr().unwrap();
+    let blackhole = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let stale = blackhole.local_addr().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("missing");
+    let file = dir.path().join("test.bin");
+    std::fs::write(&file, b"only once").unwrap();
+    let (items, sources) = collect_sources(&[file]).unwrap();
+    let task = tokio::spawn(async move {
+        let (conn, fp) = receiver.accept().await.unwrap().unwrap();
+        transfer_wire::receive_transfer(&conn, &fp, &root, |_| true).await.unwrap();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn.closed()).await;
+    });
+    let conn = sender.connect_preferred(vec![stale, stale, good], &a.fingerprint).await.unwrap();
+    assert_eq!(conn.remote_address(), good);
+    transfer_wire::send_transfer(&conn, "fallback", &items, &sources).await.unwrap();
+    conn.close(0u32.into(), b"done");
+    task.await.unwrap();
+    assert_eq!(std::fs::read(dir.path().join("missing/test.bin")).unwrap(), b"only once");
+    assert_eq!(std::fs::read_dir(dir.path().join("missing")).unwrap().count(), 1);
 }

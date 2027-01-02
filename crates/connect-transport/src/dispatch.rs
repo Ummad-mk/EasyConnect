@@ -18,6 +18,7 @@ pub enum IncomingPayload {
         transfer_id: String,
         total_bytes: u64,
         item_count: usize,
+        bytes_per_sec: Option<u64>,
     },
     Clipboard(PendingClipboardItem),
 }
@@ -29,6 +30,26 @@ pub async fn receive_incoming<F>(
     dest_root: &Path,
     policy: &PermissionPolicy,
     approve_transfer: F,
+) -> Result<IncomingPayload>
+where
+    F: FnOnce(&TransferOffer) -> bool,
+{
+    receive_metered(
+        conn,
+        dest_root,
+        policy,
+        approve_transfer,
+        Default::default(),
+    )
+    .await
+}
+
+pub async fn receive_metered<F>(
+    conn: &quinn::Connection,
+    dest_root: &Path,
+    policy: &PermissionPolicy,
+    approve_transfer: F,
+    progress: std::sync::Arc<transfer_wire::ReceiveProgress>,
 ) -> Result<IncomingPayload>
 where
     F: FnOnce(&TransferOffer) -> bool,
@@ -56,19 +77,23 @@ where
                     Capability::TransferReceive.as_str().into(),
                 ));
             }
-            let (transfer_id, total_bytes, item_count) = transfer_wire::receive_transfer_offer(
-                conn,
-                send,
-                recv,
-                offer,
-                dest_root,
-                approve_transfer,
-            )
-            .await?;
+            let (transfer_id, total_bytes, item_count, _) =
+                transfer_wire::receive_transfer_offer_timed(
+                    conn,
+                    send,
+                    recv,
+                    offer,
+                    dest_root,
+                    approve_transfer,
+                    std::time::Instant::now(),
+                    progress.clone(),
+                )
+                .await?;
             Ok(IncomingPayload::Transfer {
                 transfer_id,
                 total_bytes,
                 item_count,
+                bytes_per_sec: progress.snapshot().1,
             })
         }
         Message::ClipboardOffer(offer) => {

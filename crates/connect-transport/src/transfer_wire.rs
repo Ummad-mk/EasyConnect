@@ -33,7 +33,37 @@ pub struct TransferTimings {
     pub offer_ms: u128,
     pub first_byte_ms: Option<u128>,
     pub last_byte_ms: u128,
+    /// Cumulative time waiting for an empty source channel across all streams.
+    pub source_wait_ms: u128,
     pub total_ms: u128,
+}
+
+impl TransferTimings {
+    pub fn average_bps(&self) -> Option<u64> {
+        rate(self.bytes_sent, self.total_ms.saturating_sub(self.offer_ms))
+    }
+}
+
+fn rate(bytes: u64, ms: u128) -> Option<u64> {
+    (bytes > 0 && ms > 0).then(|| ((bytes as u128 * 1000) / ms) as u64)
+}
+
+#[derive(Default)]
+pub struct ReceiveProgress {
+    started: std::sync::OnceLock<Instant>,
+    bytes: std::sync::atomic::AtomicU64,
+}
+
+impl ReceiveProgress {
+    pub fn snapshot(&self) -> (u64, Option<u64>) {
+        let bytes = self.bytes.load(std::sync::atomic::Ordering::Relaxed);
+        (
+            bytes,
+            self.started
+                .get()
+                .and_then(|start| rate(bytes, start.elapsed().as_millis())),
+        )
+    }
 }
 
 /// Privacy-safe stage timing metrics for an incoming EasyDrop transfer (no names or paths).
@@ -99,8 +129,29 @@ pub async fn send_sources_timed_with_concurrency(
     sources: Vec<Option<TransferSource>>,
     max_concurrency: usize,
 ) -> Result<TransferTimings> {
+    send_with_progress(conn, transfer_id, items, sources, max_concurrency, None).await
+}
+
+pub async fn send_with_progress(
+    conn: &quinn::Connection,
+    transfer_id: &str,
+    items: &[TransferItem],
+    sources: Vec<Option<TransferSource>>,
+    max_concurrency: usize,
+    progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<TransferTimings> {
     let start = Instant::now();
-    let max_conc = max_concurrency.clamp(1, 16);
+    // Avoid competing sequential readers and disk writers on large video batches.
+    let large = items
+        .iter()
+        .filter(|i| !i.dir && i.size >= 32 << 20)
+        .count();
+    let max_conc = max_concurrency.clamp(1, if large > 1 { 2 } else { 16 });
+    if sources.len() != items.len() {
+        return Err(ConnectError::Protocol(
+            "source count changed before sending".into(),
+        ));
+    }
     let total_bytes = validate_manifest(items, MAX_MANIFEST_ITEMS, MAX_TRANSFER_BYTES)?;
     let (mut ctrl_send, mut ctrl_recv) = conn
         .open_bi()
@@ -115,7 +166,13 @@ pub async fn send_sources_timed_with_concurrency(
     });
     write_frame(&mut ctrl_send, &offer, MAX_FRAME).await?;
 
-    let accept = match read_frame::<_, Message>(&mut ctrl_recv, MAX_CONTROL_FRAME).await? {
+    let accept = match read_frame::<_, Message>(&mut ctrl_recv, MAX_CONTROL_FRAME)
+        .await
+        .map_err(|e| {
+            ConnectError::Transport(format!(
+                "No response to file offer. Check receiving on the other device. {e}"
+            ))
+        })? {
         Message::TransferAccept(a) => a,
         Message::TransferReject(r) => {
             return Err(ConnectError::Transport(format!(
@@ -130,9 +187,36 @@ pub async fn send_sources_timed_with_concurrency(
         }
     };
     let offer_ms = start.elapsed().as_millis();
+    // One controller for the connection, even when multiple files share it.
+    // Dropping the task set stops sampling on completion, cancellation or error.
+    #[cfg(target_os = "android")]
+    let mut control = tokio::task::JoinSet::new();
+    #[cfg(target_os = "android")]
+    if total_bytes >= 16 << 20 {
+        let link = conn.clone();
+        link.set_send_window(2 << 20);
+        control.spawn(async move {
+            let mut queue = UploadWindow::default();
+            let mut previous = link.stats().udp_tx.bytes;
+            let mut sampled = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                let stats = link.stats();
+                let elapsed = sampled.elapsed();
+                let sent = stats.udp_tx.bytes.saturating_sub(previous);
+                previous = stats.udp_tx.bytes;
+                sampled = std::time::Instant::now();
+                let rate = (sent as f64 / elapsed.as_secs_f64()) as u64;
+                if let Some(limit) = queue.sample(stats.path.rtt, stats.path.min_rtt, rate) {
+                    link.set_send_window(limit);
+                }
+            }
+        });
+    }
 
     let mut hashes = vec![String::new(); items.len()];
     let mut bytes_sent = 0u64;
+    let mut source_wait_ms = 0u128;
     let mut resumed_bytes = 0u64;
     let mut first_byte_ms: Option<u128> = None;
 
@@ -159,7 +243,8 @@ pub async fn send_sources_timed_with_concurrency(
             };
             let (done_idx, res) =
                 joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
-            let (hash, sent, item_first_ms) = res?;
+            let (hash, sent, item_first_ms, wait) = res?;
+            source_wait_ms += wait;
             hashes[done_idx] = hash;
             bytes_sent = bytes_sent.saturating_add(sent);
             if let Some(ms) = item_first_ms {
@@ -170,8 +255,12 @@ pub async fn send_sources_timed_with_concurrency(
         let conn_c = conn.clone();
         let tx_id = transfer_id.to_string();
         let size = item.size;
+        let progress = progress.clone();
         join_set.spawn(async move {
-            let res = stream_one_file(&conn_c, &tx_id, idx as u32, size, offset, src, start).await;
+            let res = stream_one_file(
+                &conn_c, &tx_id, idx as u32, size, offset, src, start, progress,
+            )
+            .await;
             (idx, res)
         });
     }
@@ -179,7 +268,8 @@ pub async fn send_sources_timed_with_concurrency(
     while let Some(joined) = join_set.join_next().await {
         let (done_idx, res) =
             joined.map_err(|e| ConnectError::Transport(format!("send worker panic: {e}")))?;
-        let (hash, sent, item_first_ms) = res?;
+        let (hash, sent, item_first_ms, wait) = res?;
+        source_wait_ms += wait;
         hashes[done_idx] = hash;
         bytes_sent = bytes_sent.saturating_add(sent);
         if let Some(ms) = item_first_ms {
@@ -195,7 +285,13 @@ pub async fn send_sources_timed_with_concurrency(
     write_frame(&mut ctrl_send, &done, MAX_FRAME).await?;
     let _ = ctrl_send.finish();
 
-    match read_frame::<_, Message>(&mut ctrl_recv, MAX_CONTROL_FRAME).await? {
+    match read_frame::<_, Message>(&mut ctrl_recv, MAX_CONTROL_FRAME)
+        .await
+        .map_err(|e| {
+            ConnectError::Transport(format!(
+                "Delivery unconfirmed. Check the receiving device before retrying. {e}"
+            ))
+        })? {
         Message::TransferOutcome(out) if out.ok => {
             let timings = TransferTimings {
                 bytes_sent,
@@ -203,10 +299,17 @@ pub async fn send_sources_timed_with_concurrency(
                 offer_ms,
                 first_byte_ms,
                 last_byte_ms,
+                source_wait_ms,
                 total_ms: start.elapsed().as_millis(),
             };
+            let stats = conn.stats();
             tracing::info!(
                 target: "easydrop_perf",
+                sent_packets = stats.path.sent_packets,
+                lost_packets = stats.path.lost_packets,
+                ack_frames = stats.frame_rx.acks,
+                mtu = stats.path.current_mtu,
+                rtt_us = stats.path.rtt.as_micros() as u64,
                 bytes_sent = timings.bytes_sent,
                 resumed_bytes = timings.resumed_bytes,
                 offer_ms = timings.offer_ms,
@@ -227,7 +330,27 @@ pub async fn send_sources_timed_with_concurrency(
     }
 }
 
-/// Pipelined single-file sender with a recycled bounded buffer pool (zero steady-state allocs).
+// Quinn may retain slices for retransmission. Recycle only after the final slice
+// is released, and never block the transport thread waiting for the reader.
+struct SendBlock {
+    data: Vec<u8>,
+    recycle: mpsc::Sender<Vec<u8>>,
+}
+
+impl AsRef<[u8]> for SendBlock {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for SendBlock {
+    fn drop(&mut self) {
+        let _ = self.recycle.try_send(std::mem::take(&mut self.data));
+    }
+}
+
+/// Hand owned buffers to Quinn without a second payload copy.
+#[allow(clippy::too_many_arguments)]
 async fn stream_one_file(
     conn: &quinn::Connection,
     transfer_id: &str,
@@ -236,7 +359,8 @@ async fn stream_one_file(
     offset: u64,
     src: TransferSource,
     start: Instant,
-) -> Result<(String, u64, Option<u128>)> {
+    progress: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+) -> Result<(String, u64, Option<u128>, u128)> {
     let mut stream = conn
         .open_uni()
         .await
@@ -256,9 +380,6 @@ async fn stream_one_file(
     };
     let (data_tx, mut data_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
     let (free_tx, mut free_rx) = mpsc::channel::<Vec<u8>>(pool_slots);
-    for _ in 0..pool_slots {
-        let _ = free_tx.try_send(vec![0u8; chunk_cap]);
-    }
 
     let reader_handle = tokio::task::spawn_blocking(move || -> Result<String> {
         let mut file = match src {
@@ -286,35 +407,74 @@ async fn stream_one_file(
             }
         }
 
-        while let Some(mut chunk) = free_rx.blocking_recv() {
-            chunk.resize(chunk_cap, 0);
-            let n = file.read(&mut chunk)?;
-            if n == 0 {
-                break;
-            }
-            chunk.truncate(n);
+        // The bounded data channel and QUIC send window cap read-ahead. Waiting
+        // for a particular buffer here could stall the stream on a delayed ACK.
+        let mut remaining = expected_size - offset;
+        while remaining > 0 && !data_tx.is_closed() {
+            let mut chunk = free_rx.try_recv().unwrap_or_default();
+            let n = remaining.min(chunk_cap as u64) as usize;
+            chunk.resize(n, 0);
+            file.read_exact(&mut chunk).map_err(|e| match e.kind() {
+                std::io::ErrorKind::UnexpectedEof => ConnectError::Protocol(
+                    "File was truncated during transfer. Select it again.".into(),
+                ),
+                _ => e.into(),
+            })?;
+            remaining -= n as u64;
             hasher.update(&chunk);
             if data_tx.blocking_send(chunk).is_err() {
                 break;
             }
+        }
+        if remaining == 0 && file.read(&mut [0u8; 1])? != 0 {
+            return Err(ConnectError::Protocol(
+                "File grew during transfer. Select it again.".into(),
+            ));
         }
         Ok(hasher.finalize().to_hex().to_string())
     });
 
     let mut sent = 0u64;
     let mut first_byte_ms: Option<u128> = None;
-    while let Some(chunk) = data_rx.recv().await {
+    let mut source_wait = std::time::Duration::ZERO;
+    loop {
+        let chunk = match data_rx.try_recv() {
+            Ok(chunk) => chunk,
+            Err(mpsc::error::TryRecvError::Disconnected) => break,
+            Err(mpsc::error::TryRecvError::Empty) => {
+                let waiting = Instant::now();
+                let Some(chunk) = data_rx.recv().await else {
+                    break;
+                };
+                source_wait += waiting.elapsed();
+                chunk
+            }
+        };
+        let n = chunk.len() as u64;
         stream
-            .write_all(&chunk)
+            .write_chunk(bytes::Bytes::from_owner(SendBlock {
+                data: chunk,
+                recycle: free_tx.clone(),
+            }))
             .await
             .map_err(|e| ConnectError::Transport(format!("stream write: {e}")))?;
         if first_byte_ms.is_none() {
             first_byte_ms = Some(start.elapsed().as_millis());
         }
-        sent = sent.saturating_add(chunk.len() as u64);
-        let _ = free_tx.try_send(chunk);
+        sent = sent.saturating_add(n);
+        if let Some(bytes) = &progress {
+            bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     drop(free_tx);
+    if sent + offset != expected_size {
+        reader_handle
+            .await
+            .map_err(|e| ConnectError::Transport(format!("reader task join: {e}")))??;
+        return Err(ConnectError::Protocol(
+            "File size changed during transfer. Select the file again.".into(),
+        ));
+    }
     stream
         .finish()
         .map_err(|e| ConnectError::Transport(format!("stream finish: {e}")))?;
@@ -322,7 +482,7 @@ async fn stream_one_file(
     let hash = reader_handle
         .await
         .map_err(|e| ConnectError::Transport(format!("reader task join: {e}")))??;
-    Ok((hash, sent, first_byte_ms))
+    Ok((hash, sent, first_byte_ms, source_wait.as_millis()))
 }
 
 /// Receive a transfer offer, validate paths & quota, support `.ecpart` resume, verify BLAKE3, and finalize.
@@ -363,7 +523,17 @@ where
         }
     };
 
-    receive_transfer_offer_timed(conn, ctrl_send, ctrl_recv, offer, dest_root, approve, start).await
+    receive_transfer_offer_timed(
+        conn,
+        ctrl_send,
+        ctrl_recv,
+        offer,
+        dest_root,
+        approve,
+        start,
+        Default::default(),
+    )
+    .await
 }
 
 /// Process an already-read [`TransferOffer`] on an accepted bidirectional control stream.
@@ -386,13 +556,14 @@ where
         dest_root,
         approve,
         Instant::now(),
+        Default::default(),
     )
     .await?;
     Ok((id, bytes, count))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn receive_transfer_offer_timed<F>(
+pub(crate) async fn receive_transfer_offer_timed<F>(
     conn: &quinn::Connection,
     mut ctrl_send: quinn::SendStream,
     mut ctrl_recv: quinn::RecvStream,
@@ -400,6 +571,7 @@ async fn receive_transfer_offer_timed<F>(
     dest_root: &Path,
     approve: F,
     start: Instant,
+    progress: std::sync::Arc<ReceiveProgress>,
 ) -> Result<(String, u64, usize, ReceiveTimings)>
 where
     F: FnOnce(&TransferOffer) -> bool,
@@ -422,6 +594,20 @@ where
         }
     };
 
+    if std::fs::create_dir_all(dest_root).is_err() {
+        let reason = "Receiving folder unavailable. Choose a writable folder on the receiver.";
+        write_frame(
+            &mut ctrl_send,
+            &Message::TransferReject(TransferReject {
+                transfer_id: offer.transfer_id.clone(),
+                reason: reason.into(),
+            }),
+            MAX_CONTROL_FRAME,
+        )
+        .await?;
+        let _ = ctrl_send.finish();
+        return Err(ConnectError::Transport(reason.into()));
+    }
     if let Some(avail) = available_disk_bytes(dest_root)
         && avail < total_bytes
     {
@@ -484,6 +670,7 @@ where
         staging_paths.push(stage);
     }
 
+    let _ = progress.started.set(Instant::now());
     write_frame(
         &mut ctrl_send,
         &Message::TransferAccept(TransferAccept {
@@ -547,8 +734,9 @@ where
         let stage = staging_paths[idx].clone();
         let expected_size = item.size;
         let offset = hdr.offset;
+        let meter = progress.clone();
         join_set.spawn(async move {
-            let res = receive_one_file(recv, stage, offset, expected_size, start).await;
+            let res = receive_one_file(recv, stage, offset, expected_size, start, meter).await;
             (idx, res)
         });
     }
@@ -686,6 +874,7 @@ async fn receive_one_file(
     offset: u64,
     expected_size: u64,
     start: Instant,
+    meter: std::sync::Arc<ReceiveProgress>,
 ) -> Result<(String, Option<u128>)> {
     let chunk_cap = expected_size.max(1).min(CHUNK_SIZE as u64) as usize;
     let pool_slots = if expected_size <= CHUNK_SIZE as u64 {
@@ -761,6 +950,9 @@ async fn receive_one_file(
                 "file exceeded offered size".into(),
             ));
         }
+        meter
+            .bytes
+            .fetch_add(filled as u64, std::sync::atomic::Ordering::Relaxed);
         if data_tx.send(buf).await.is_err() {
             break;
         }
@@ -785,4 +977,140 @@ fn now_unix() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    #[test]
+    fn rate_excludes_approval_and_unmeasured_samples() {
+        let mut t = TransferTimings {
+            bytes_sent: 150_000_000,
+            total_ms: 12000,
+            offer_ms: 10000,
+            ..Default::default()
+        };
+        assert_eq!(t.average_bps(), Some(75_000_000));
+        t.offer_ms = t.total_ms;
+        assert_eq!(t.average_bps(), None);
+        assert_eq!(rate(0, 10), None);
+    }
+}
+
+// Bound application read-ahead independently of BBR's congestion and pacing decisions.
+// Only respond to sustained queueing above the measured path minimum. A high base
+// RTT on a slower route is not itself evidence of local buffer buildup.
+#[cfg(any(target_os = "android", test))]
+struct UploadWindow {
+    limit: u64,
+    streak: i8,
+    recent_rate: u64,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Default for UploadWindow {
+    fn default() -> Self {
+        Self {
+            limit: 2 << 20,
+            streak: 0,
+            recent_rate: 0,
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+impl UploadWindow {
+    fn sample(
+        &mut self,
+        rtt: std::time::Duration,
+        minimum: std::time::Duration,
+        bytes_per_second: u64,
+    ) -> Option<u64> {
+        let delay = rtt.saturating_sub(minimum).as_millis();
+        // A transient scheduling gap must not collapse the window. Track new
+        // peaks immediately, then decay over several 120 ms samples.
+        self.recent_rate = bytes_per_second.max(self.recent_rate - self.recent_rate / 4);
+        // Budget one base RTT and at most 20 ms of queued data. Using the full
+        // inflated RTT here let a backlog keep its own queue permanently full.
+        let budget = rtt.min(minimum.saturating_add(std::time::Duration::from_millis(20)));
+        let in_flight = (self.recent_rate as f64 * budget.as_secs_f64()) as u64;
+        let floor = in_flight.saturating_add(256 << 10).clamp(1 << 20, 2 << 20);
+        self.streak = if delay >= 18 {
+            self.streak.max(0) + 1
+        } else if delay <= 12 {
+            self.streak.min(0) - 1
+        } else {
+            0
+        };
+        let prev = self.limit;
+        if self.streak >= 2 {
+            self.limit = (prev * 3 / 4).max(floor);
+        } else if self.streak <= -3 {
+            self.limit = (prev + (256 << 10)).min(2 << 20);
+        } else {
+            return None;
+        }
+        self.streak = 0;
+        (prev != self.limit).then_some(self.limit)
+    }
+}
+
+#[test]
+fn upload_window_ignores_spikes_and_recovers() {
+    use std::time::Duration as D;
+    let mut window = UploadWindow::default();
+    let low = D::from_millis(4);
+    let high = D::from_millis(35);
+    assert_eq!(window.sample(high, low, 20_000_000), None);
+    assert_eq!(window.sample(low, low, 20_000_000), None);
+    for _ in 0..10 {
+        window.sample(high, low, 20_000_000);
+    }
+    assert_eq!(window.limit, 1 << 20);
+    // Four 256 KiB increases, each after three low-delay samples.
+    for _ in 0..(4 * 3) {
+        window.sample(low, low, 20_000_000);
+    }
+    assert_eq!(window.limit, 2 << 20);
+    for _ in 0..10 {
+        window.sample(high, high, 20_000_000);
+    }
+    assert_eq!(window.limit, 2 << 20);
+}
+
+#[test]
+fn upload_window_preserves_busy_links_and_reopens_after_a_slow_period() {
+    use std::time::Duration as D;
+    let mut window = UploadWindow::default();
+    let low = D::from_millis(3);
+    let high = D::from_millis(26);
+    for _ in 0..6 {
+        assert_eq!(window.sample(high, low, 82_000_000), None);
+    }
+    for _ in 0..6 {
+        window.sample(high, low, 22_000_000);
+    }
+    assert_eq!(window.limit, 1 << 20);
+    assert_eq!(window.sample(high, low, 82_000_000), None);
+    assert_eq!(window.sample(high, low, 82_000_000), Some(2 << 20));
+}
+
+#[test]
+fn upload_window_does_not_treat_backlog_as_path_capacity() {
+    use std::time::Duration as D;
+    let minimum = D::from_millis(3);
+    let mut window = UploadWindow::default();
+    for _ in 0..6 {
+        window.sample(D::from_millis(55), minimum, 45_000_000);
+    }
+    let steady = window.limit;
+    assert!((1 << 20..=3 << 19).contains(&steady));
+    for _ in 0..6 {
+        window.sample(D::from_millis(100), minimum, 45_000_000);
+    }
+    assert_eq!(steady, window.limit);
+    // A single slow sample during an otherwise busy period is not a new rate.
+    window.sample(D::from_millis(30), minimum, 82_000_000);
+    window.sample(D::from_millis(30), minimum, 20_000_000);
+    assert!(window.limit > steady);
 }
