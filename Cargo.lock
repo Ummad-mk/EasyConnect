@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "connect-agent"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "connect-clipboard",
@@ -983,11 +983,12 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "connect-clipboard"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "blake3",
  "connect-core",
@@ -998,7 +999,7 @@ dependencies = [
 
 [[package]]
 name = "connect-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "thiserror 2.0.27",
@@ -1006,7 +1007,7 @@ dependencies = [
 
 [[package]]
 name = "connect-identity"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "connect-core",
  "rcgen",
@@ -1020,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "connect-ipc"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "connect-core",
  "serde",
@@ -1030,7 +1031,7 @@ dependencies = [
 
 [[package]]
 name = "connect-mobile"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "connect-clipboard",
  "connect-core",
@@ -1047,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "connect-protocol"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "connect-core",
  "serde",
@@ -1057,7 +1058,7 @@ dependencies = [
 
 [[package]]
 name = "connect-storage"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "connect-core",
  "rusqlite",
@@ -1068,7 +1069,7 @@ dependencies = [
 
 [[package]]
 name = "connect-testkit"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "blake3",
  "connect-clipboard",
@@ -1084,7 +1085,7 @@ dependencies = [
 
 [[package]]
 name = "connect-theme"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "serde",
  "toml 0.9.12+spec-1.1.0",
@@ -1092,7 +1093,7 @@ dependencies = [
 
 [[package]]
 name = "connect-transfer"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "blake3",
  "connect-core",
@@ -1104,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "connect-transport"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "blake3",
  "bytes",
@@ -1125,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "connect-ui"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "connect-core",
